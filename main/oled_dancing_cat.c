@@ -13,16 +13,15 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "anim_storage.h"
+#include "i2c_bus.h"
 
 static const char *TAG = "oled_hud";
 
-#define OLED_I2C_PORT           I2C_NUM_0
 #define OLED_I2C_FREQ_HZ        400000
 #define OLED_I2C_TIMEOUT_MS     50
 #define OLED_BOOT_SPLASH_FRAMES 27
 #define OLED_RESULT_HOLD_US     (3000000LL)
 
-static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_oled_dev = NULL;
 static uint8_t *s_psram_frames = NULL;
 static uint8_t *s_default_psram_buf = NULL;
@@ -62,6 +61,11 @@ static oled_hud_state_t s_hud_state = {
     .lid_hold_rem_ds = 0,
     .lid_hold_total_ds = 30,
     .pir_active = false,
+    .battery_present = false,
+    .battery_soc_pct = 0,
+    .battery_voltage_v = 0.0f,
+    .battery_charging = false,
+    .battery_low = false,
 };
 
 static oled_warn_code_t s_modal_code = OLED_WARN_NONE;
@@ -100,20 +104,10 @@ static void oled_set_hw_invert(bool invert)
 
 static esp_err_t oled_hw_init(void)
 {
-    i2c_master_bus_config_t bus_cfg = {
-        .i2c_port = OLED_I2C_PORT,
-        .sda_io_num = (gpio_num_t)CONFIG_SMARTBIN_OLED_SDA_GPIO,
-        .scl_io_num = (gpio_num_t)CONFIG_SMARTBIN_OLED_SCL_GPIO,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags = {
-            .enable_internal_pullup = true,
-        },
-    };
-    esp_err_t err = i2c_new_master_bus(&bus_cfg, &s_i2c_bus);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "i2c_new_master_bus failed: %s", esp_err_to_name(err));
-        return err;
+    i2c_master_bus_handle_t i2c_bus = smartbin_i2c_bus_get();
+    if (i2c_bus == NULL) {
+        ESP_LOGE(TAG, "Shared I2C bus is not initialized");
+        return ESP_ERR_INVALID_STATE;
     }
 
     i2c_device_config_t dev_cfg = {
@@ -121,7 +115,7 @@ static esp_err_t oled_hw_init(void)
         .device_address = CONFIG_SMARTBIN_OLED_I2C_ADDR,
         .scl_speed_hz = OLED_I2C_FREQ_HZ,
     };
-    err = i2c_master_bus_add_device(s_i2c_bus, &dev_cfg, &s_oled_dev);
+    esp_err_t err = i2c_master_bus_add_device(i2c_bus, &dev_cfg, &s_oled_dev);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "i2c_master_bus_add_device failed: %s", esp_err_to_name(err));
         return err;
@@ -205,6 +199,22 @@ static const char *trigger_short_name(smartbin_trigger_t t)
     }
 }
 
+static void draw_battery_icon(uint8_t *fb, int x, int y, uint8_t soc_pct)
+{
+    /* 11x7 outer body + 2x3 positive terminal nub on the right */
+    oled_fb_draw_rect(fb, x, y, 11, 7, true);
+    oled_fb_fill_rect(fb, x + 11, y + 2, 2, 3, true);
+
+    /* Inner fill bar: max 7px wide (x+2..x+8), 3px tall (y+2..y+4) */
+    int fill_w = ((int)soc_pct * 7 + 50) / 100;
+    if (fill_w > 7) {
+        fill_w = 7;
+    }
+    if (fill_w > 0) {
+        oled_fb_fill_rect(fb, x + 2, y + 2, fill_w, 3, true);
+    }
+}
+
 static void draw_hud_chrome(uint8_t *fb, const oled_hud_state_t *st, const char *mode_tag)
 {
     char net_buf[24];
@@ -216,9 +226,26 @@ static void draw_hud_chrome(uint8_t *fb, const oled_hud_state_t *st, const char 
     memset(&fb[7 * OLED_FB_WIDTH], 0x00, OLED_FB_WIDTH);
 
     format_net_badge(st, net_buf, sizeof(net_buf));
-    snprintf(top_line, sizeof(top_line), "%-9.9s %-6.6s %3u%%",
-             net_buf, mode_tag, (unsigned)st->fill_percent);
-    oled_fb_draw_text(fb, 1, 0, top_line, true, 1);
+    if (st->battery_present) {
+        snprintf(top_line, sizeof(top_line), "%-8.8s", net_buf);
+        oled_fb_draw_text(fb, 1, 0, top_line, true, 1);
+        snprintf(top_line, sizeof(top_line), "%-6.6s", mode_tag);
+        oled_fb_draw_text(fb, 50, 0, top_line, true, 1);
+
+        draw_battery_icon(fb, 88, 0, st->battery_soc_pct);
+        if (st->battery_charging && st->battery_soc_pct < 100U) {
+            snprintf(top_line, sizeof(top_line), "+%2u%%", (unsigned)st->battery_soc_pct);
+        } else if (st->battery_charging) {
+            snprintf(top_line, sizeof(top_line), "CHG!");
+        } else {
+            snprintf(top_line, sizeof(top_line), "%3u%%", (unsigned)st->battery_soc_pct);
+        }
+        oled_fb_draw_text(fb, 103, 0, top_line, true, 1);
+    } else {
+        snprintf(top_line, sizeof(top_line), "%-9.9s %-6.6s %3u%%",
+                 net_buf, mode_tag, (unsigned)st->fill_percent);
+        oled_fb_draw_text(fb, 1, 0, top_line, true, 1);
+    }
 
     snprintf(bot_line, sizeof(bot_line), "%4.1fcm", st->distance_cm);
     oled_fb_draw_text(fb, 1, 57, bot_line, true, 1);
@@ -523,6 +550,7 @@ static void render_warning_modal_overlay(uint8_t *fb, oled_warn_code_t code,
         case OLED_WARN_WIFI_FAILOVER:     title = "[!] WIFI OFFLINE"; break;
         case OLED_WARN_WIFI_RESET:        title = "[i] WIFI CLEARED"; break;
         case OLED_WARN_BLE_ACTIVE:        title = "[i] BLE & STATUS"; break;
+        case OLED_WARN_LOW_BATTERY:       title = "[!] LOW BATTERY"; break;
         default: break;
     }
 
@@ -823,6 +851,18 @@ void oled_hud_set_lid_state(smartbin_lid_state_t lid_state, uint16_t hold_rem_ds
     s_hud_state.lid_hold_total_ds = hold_total_ds;
     s_hud_state.pir_active = pir_active;
     s_hud_state.open_cycles = open_cycles;
+    taskEXIT_CRITICAL(&s_hud_mux);
+}
+
+void oled_hud_set_battery_state(bool present, uint8_t soc_pct, float voltage_v,
+                                bool charging, bool low_battery)
+{
+    taskENTER_CRITICAL(&s_hud_mux);
+    s_hud_state.battery_present = present;
+    s_hud_state.battery_soc_pct = (soc_pct > 100U) ? 100U : soc_pct;
+    s_hud_state.battery_voltage_v = voltage_v;
+    s_hud_state.battery_charging = charging;
+    s_hud_state.battery_low = low_battery;
     taskEXIT_CRITICAL(&s_hud_mux);
 }
 

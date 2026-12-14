@@ -50,6 +50,8 @@ typedef struct {
     uint8_t hold_open_s;           /* Default: 3 s    */
     uint32_t open_cycles;          /* Persisted total lid open counter */
     bool deep_sleep_enabled;       /* Deep sleep between events */
+    uint16_t batt_capacity_mah;    /* Nominal 1S cell capacity in mAh */
+    uint8_t batt_low_pct;          /* Low-battery warning threshold (%) */
 } smartbin_config_t;
 
 /**
@@ -64,6 +66,12 @@ typedef struct {
     uint32_t open_cycles;
     int8_t wifi_rssi;
     uint32_t uptime_s;
+    bool battery_present;
+    uint8_t battery_pct;
+    float battery_v;
+    float battery_ma;
+    bool battery_charging;
+    bool battery_low;
 } smartbin_telemetry_t;
 
 /**

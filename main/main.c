@@ -10,7 +10,9 @@
 #include "servo_sg90.h"
 #include "ultrasonic_hcsr04.h"
 #include "rgb_status.h"
+#include "i2c_bus.h"
 #include "oled_dancing_cat.h"
+#include "battery_ina219.h"
 #include "net_ble_mqtt.h"
 #include "trash_bin_fsm.h"
 
@@ -20,6 +22,7 @@ static void on_remote_config_updated(const smartbin_config_t *new_cfg)
 {
     if (new_cfg != NULL) {
         trash_bin_fsm_reload_timer(new_cfg->periodic_interval_s);
+        battery_ina219_update_config(new_cfg->batt_capacity_mah, new_cfg->batt_low_pct);
     }
 }
 
@@ -42,15 +45,19 @@ void app_main(void)
     esp_sleep_wakeup_cause_t wakeup_cause = power_mgr_get_wakeup_cause();
     ESP_ERROR_CHECK(power_mgr_init());
 
-    /* 3. Start independent Core 1 OLED "Chinese Dancing Cat" GIF engine (SCL=6, SDA=7) */
-    ESP_ERROR_CHECK(oled_dancing_cat_start(cfg->oled_sleep_timeout_s));
+    /* 3. Initialize shared I2C_NUM_0 bus (SCL=6, SDA=7) for OLED (0x3C) + INA219 (0x40) */
+    ESP_ERROR_CHECK(smartbin_i2c_bus_init());
 
-    /* 4. Initialize Onboard WS2812B Status RGB LED (GPIO 48), SG90 Servo (GPIO 21), and HC-SR04 (GPIO 5, 18) */
+    /* 4. Start independent Core 1 OLED "Chinese Dancing Cat" GIF engine + Core 0 INA219 SoC monitor */
+    ESP_ERROR_CHECK(oled_dancing_cat_start(cfg->oled_sleep_timeout_s));
+    ESP_ERROR_CHECK(battery_ina219_start(cfg->batt_capacity_mah, cfg->batt_low_pct));
+
+    /* 5. Initialize Onboard WS2812B Status RGB LED (GPIO 48), SG90 Servo (GPIO 21), and HC-SR04 (GPIO 5, 18) */
     rgb_status_init();
     ESP_ERROR_CHECK(servo_sg90_init(cfg->servo_closed_angle));
     ESP_ERROR_CHECK(ultrasonic_hcsr04_init());
 
-    /* 5. Initialize Wi-Fi STA, NimBLE Provisioning/Failover, MQTT Client & PSRAM Ring Buffer */
+    /* 6. Initialize Wi-Fi STA, NimBLE Provisioning/Failover, MQTT Client & PSRAM Ring Buffer */
     const net_cmd_callbacks_t net_cbs = {
         .on_measure_now    = trash_bin_fsm_trigger_measure_now,
         .on_open_lid       = trash_bin_fsm_trigger_remote_open,
@@ -58,7 +65,7 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(net_ble_mqtt_init(&net_cbs));
 
-    /* 6. Start Core 0 Smart Trash Bin Finite State Machine (PIR GPIO 2 + Periodic Timer) */
+    /* 7. Start Core 0 Smart Trash Bin Finite State Machine (PIR GPIO 2 + Periodic Timer) */
     ESP_ERROR_CHECK(trash_bin_fsm_start(wakeup_cause));
 
     ESP_LOGI(TAG, "All subsystems started successfully.");

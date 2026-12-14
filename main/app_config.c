@@ -40,6 +40,8 @@ esp_err_t app_config_load(smartbin_config_t *cfg)
 #else
     cfg->deep_sleep_enabled   = false;
 #endif
+    cfg->batt_capacity_mah    = (uint16_t)CONFIG_SMARTBIN_BATT_CAPACITY_MAH;
+    cfg->batt_low_pct         = (uint8_t)CONFIG_SMARTBIN_BATT_LOW_PCT;
 
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
@@ -81,6 +83,11 @@ esp_err_t app_config_load(smartbin_config_t *cfg)
         cfg->open_cycles = u32_val;
     }
 
+    uint16_t u16_val = 0;
+    if (nvs_get_u16(handle, "batt_cap", &u16_val) == ESP_OK && u16_val >= 100 && u16_val <= 20000) {
+        cfg->batt_capacity_mah = u16_val;
+    }
+
     uint8_t u8_val = 0;
     if (nvs_get_u8(handle, "deep_sleep", &u8_val) == ESP_OK) {
         cfg->deep_sleep_enabled = (u8_val != 0);
@@ -88,10 +95,14 @@ esp_err_t app_config_load(smartbin_config_t *cfg)
     if (nvs_get_u8(handle, "oled_ui_mode", &u8_val) == ESP_OK && u8_val <= 2) {
         cfg->oled_ui_mode = u8_val;
     }
+    if (nvs_get_u8(handle, "batt_low", &u8_val) == ESP_OK && u8_val >= 5 && u8_val <= 50) {
+        cfg->batt_low_pct = u8_val;
+    }
 
     nvs_close(handle);
-    ESP_LOGI(TAG, "Loaded NVS config: SSID='%s', MQTT='%s', Full=%.1fcm, Empty=%.1fcm, Cycles=%" PRIu32,
-             cfg->wifi_ssid, cfg->mqtt_uri, cfg->full_dist_cm, cfg->empty_dist_cm, cfg->open_cycles);
+    ESP_LOGI(TAG, "Loaded NVS config: SSID='%s', MQTT='%s', Full=%.1fcm, Empty=%.1fcm, Cycles=%" PRIu32 ", Batt=%umAh/%u%%",
+             cfg->wifi_ssid, cfg->mqtt_uri, cfg->full_dist_cm, cfg->empty_dist_cm,
+             cfg->open_cycles, (unsigned)cfg->batt_capacity_mah, (unsigned)cfg->batt_low_pct);
     return ESP_OK;
 }
 
@@ -116,8 +127,10 @@ esp_err_t app_config_save(const smartbin_config_t *cfg)
     nvs_set_u32(handle, "periodic_s", cfg->periodic_interval_s);
     nvs_set_u32(handle, "oled_sleep_s", cfg->oled_sleep_timeout_s);
     nvs_set_u32(handle, "open_cycles", cfg->open_cycles);
+    nvs_set_u16(handle, "batt_cap", cfg->batt_capacity_mah);
     nvs_set_u8(handle, "deep_sleep", cfg->deep_sleep_enabled ? 1 : 0);
     nvs_set_u8(handle, "oled_ui_mode", cfg->oled_ui_mode);
+    nvs_set_u8(handle, "batt_low", cfg->batt_low_pct);
 
     err = nvs_commit(handle);
     nvs_close(handle);

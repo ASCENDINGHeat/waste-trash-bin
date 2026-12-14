@@ -193,6 +193,10 @@ In addition to the 6 base screens above, the **Core 1** compositor supports a **
 | **`OLED_WARN_WIFI_FAILOVER`** | Wi-Fi lost after 5 retries $\rightarrow$ switched to BLE `0xFF00` | `[!] WIFI OFFLINE` | `Switched to BLE Mode` / `Buffering in PSRAM` | `3.5 s` |
 | **`OLED_WARN_WIFI_RESET`** | `BOOT` (`GPIO 0`) held $0.8\text{–}3\text{ s}$ (countdown) / $3\text{ s}$ erase / remote `reset_wifi` | `[i] WIFI CLEARED` | `Reset WiFi: X.Xs` countdown or `NVS WiFi cleared` / `BLE Setup Active` | `4.0 s` |
 | **`OLED_WARN_BLE_ACTIVE`** | Short press of `BOOT` (`GPIO 0`) button | `[i] BLE & STATUS` | `BLE: SmartBin-S3-XXXX` / `IP:<sta_ip>` or `Ready to Pair!` | `4.0 s` |
+| **`OLED_WARN_LOW_BATTERY`** | 1S INA219 `SoC <= batt_low_pct` (default `15%`) or `Vbat <= 3.30V` while not charging | `[!] LOW BATTERY` | `Battery: XX% (X.XXV)` / `Please recharge 1S` | `4.0 s` |
+
+> [!NOTE]
+> **Top Status Bar Battery Indicator**: When an INA219 (`0x40`) is detected on the shared `I2C_NUM_0` bus (`GPIO 6`/`7`), Page 0 renders a compact `11x7` battery icon + `SoC%` (or `+XX%` / `CHG!` while charging) on the right side (`x=88..127`). When absent (USB-only), Page 0 keeps the fill percentage readout.
 
 ---
 
@@ -200,8 +204,9 @@ In addition to the 6 base screens above, the **Core 1** compositor supports a **
 
 ```mermaid
 flowchart LR
-    subgraph Core0["Core 0 - FSM and Network"]
+    subgraph Core0["Core 0 - FSM, Battery and Network"]
         FSM["trash_bin_fsm.c"]
+        BATT["battery_ina219.c"]
         NET["net_ble_mqtt.c"]
     end
 
@@ -225,6 +230,7 @@ flowchart LR
     end
 
     FSM -->|"oled_hud_update() / oled_hud_show_warning()"| STATE
+    BATT -->|"oled_hud_set_battery_state() / oled_hud_show_warning()"| STATE
     NET -->|"oled_hud_update() / oled_hud_show_warning()"| STATE
     STATE --> COMP
 ```
@@ -244,8 +250,15 @@ typedef enum {
     OLED_WARN_SENSOR_ECHO_ERR,     /* HC-SR04 ultrasonic timeout             */
     OLED_WARN_WIFI_FAILOVER,       /* Wi-Fi disconnected -> BLE failover     */
     OLED_WARN_WIFI_RESET,          /* NVS Wi-Fi credentials cleared          */
-    OLED_WARN_BLE_ACTIVE           /* BOOT button pressed -> BLE/status info */
+    OLED_WARN_BLE_ACTIVE,          /* BOOT button pressed -> BLE/status info */
+    OLED_WARN_LOW_BATTERY          /* 1S battery SoC <= threshold / <= 3.30V */
 } oled_warn_code_t;
+
+/**
+ * @brief Update 1S INA219 battery State of Charge fields inside the shared HUD snapshot.
+ */
+void oled_hud_set_battery_state(bool present, uint8_t soc_pct, float voltage_v,
+                                bool charging, bool low_battery);
 
 /**
  * @brief Trigger a non-blocking centered warning popup modal over the current screen.

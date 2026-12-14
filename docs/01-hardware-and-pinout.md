@@ -56,8 +56,9 @@
 | **Ultrasonic (`HC-SR04`)** | Trash Level Trigger | `TRIG` | **`GPIO 5`** | Digital Output ($10\text{ }\mu\text{s}$ pulse) | `esp_driver_gpio` / `esp_driver_rmt` |
 | **Ultrasonic (`HC-SR04`)** | Trash Level Echo | `ECHO` | **`GPIO 18`** | Digital Input (Pulse width) | `esp_driver_gpio` + `esp_timer` / `esp_driver_rmt` |
 | **Micro Servo (`SG90`)** | Lid Actuator | `PWM` | **`GPIO 21`** | 50 Hz PWM Output ($500\text{–}2500\text{ }\mu\text{s}$) | `esp_driver_ledc` |
-| **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SCL` | **`GPIO 6`** | I2C Master Clock (400 kHz) | `esp_driver_i2c` (`driver/i2c_master.h`) |
-| **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SDA` | **`GPIO 7`** | I2C Master Data (400 kHz) | `esp_driver_i2c` (`driver/i2c_master.h`) |
+| **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SCL` | **`GPIO 6`** | I2C Master Clock (400 kHz, `0x3C`) | `esp_driver_i2c` (`i2c_bus.c`) |
+| **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SDA` | **`GPIO 7`** | I2C Master Data (400 kHz, `0x3C`) | `esp_driver_i2c` (`i2c_bus.c`) |
+| **Battery Monitor (`INA219`)** | 1S SoC & Current | `SCL`/`SDA` | **`GPIO 6`/`7`** | Shared `I2C_NUM_0` (`0x40`, `R100`) | `esp_driver_i2c` (`battery_ina219.c`) |
 | **Onboard RGB (`WS2812B`)** | Bin & BLE Status | `DIN` | **`GPIO 48`** | RMT Addressable LED | `esp_driver_rmt` + `espressif/led_strip` |
 | **5V Rail Gate (Optional)** | Battery Saver | `EN` | **`GPIO 4`** *(optional)* | Digital Output (HIGH = 5V ON) | `esp_driver_gpio` |
 
@@ -69,4 +70,8 @@
 2. **Servo 5V Decoupling (`SG90` on `GPIO 21`)**:
    - Place a **$470\text{ }\mu\text{F}\text{–}1000\text{ }\mu\text{F}$ electrolytic capacitor** across `5V` and `GND` near the `SG90` connector to prevent servo startup current spikes ($400\text{–}650\text{ mA}$) from dipping the 5V rail and false-triggering the `HC-SR501` PIR sensor or resetting the MCU.
 3. **I2C Pull-Ups (`GPIO 6` & `GPIO 7`)**:
-   - Enable internal pull-ups (`flags.enable_internal_pullup = true` in `i2c_master_bus_config_t`); most breakout OLED modules also include onboard $4.7\text{ k}\Omega$ pull-up resistors to `3V3`.
+   - Enable internal pull-ups (`flags.enable_internal_pullup = true` in `i2c_master_bus_config_t`); most breakout OLED and INA219 modules also include onboard $4.7\text{ k}\Omega$–$10\text{ k}\Omega$ pull-up resistors to `3V3`.
+4. **INA219 High-Side 1S Battery Wiring (`0x40`, `R100` Shunt)**:
+   - Place the INA219 **between the 1S cell (or BMS `OUT+`) and the 5V boost converter input** so it measures the true `3.0V–4.2V` battery voltage and real battery-side current (including boost losses): `1S Battery (+) -> VIN+`, `VIN- -> Boost IN+`.
+   - Power `INA219 VCC` from ESP32-S3 **`3V3`** (never `5V`, since ESP32-S3 I2C pins are 3.3V only) and tie `INA219 GND` to the common ground shared by the 1S battery `(-)` (BMS `OUT-`), boost `IN-`/`OUT-`, and MCU `GND`.
+   - If the INA219 is not connected (e.g., USB-only bench testing), firmware gracefully disables battery telemetry (`battery_present: false`).
