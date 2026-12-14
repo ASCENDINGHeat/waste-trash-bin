@@ -48,9 +48,9 @@ void app_main(void)
     /* 3. Initialize shared I2C_NUM_0 bus (SCL=6, SDA=7) for OLED (0x3C) + INA219 (0x40) */
     ESP_ERROR_CHECK(smartbin_i2c_bus_init());
 
-    /* 4. Start independent Core 1 OLED "Chinese Dancing Cat" GIF engine + Core 0 INA219 SoC monitor */
-    ESP_ERROR_CHECK(oled_dancing_cat_start(cfg->oled_sleep_timeout_s));
+    /* 4. Probe/init INA219 while I2C bus is idle, then start Core 1 OLED HUD engine */
     ESP_ERROR_CHECK(battery_ina219_start(cfg->batt_capacity_mah, cfg->batt_low_pct));
+    ESP_ERROR_CHECK(oled_dancing_cat_start(cfg->oled_sleep_timeout_s));
 
     /* 5. Initialize Onboard WS2812B Status RGB LED (GPIO 48), SG90 Servo (GPIO 21), and HC-SR04 (GPIO 5, 18) */
     rgb_status_init();

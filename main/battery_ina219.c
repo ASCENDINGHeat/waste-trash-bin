@@ -33,8 +33,8 @@ static const char *TAG = "batt_ina219";
 #define INA219_CFG_ACTIVE       ((0U << 13) | (3U << 11) | (0xAU << 7) | (0xAU << 3) | 0x7U)
 #define INA219_CFG_POWERDOWN    (INA219_CFG_ACTIVE & ~0x7U)
 
-#define INA219_I2C_FREQ_HZ      400000
-#define INA219_I2C_TIMEOUT_MS   50
+#define INA219_I2C_FREQ_HZ      100000
+#define INA219_I2C_TIMEOUT_MS   200
 #define INA219_POLL_INTERVAL_MS 1000
 
 /* Current LSB = 100 uA/bit (0.1 mA/bit), Power LSB = 20 * Current_LSB = 2.0 mW/bit */
@@ -308,23 +308,48 @@ esp_err_t battery_ina219_start(uint16_t capacity_mah, uint8_t low_pct)
         return ESP_OK;
     }
 
-    /* Probe 0x40 gracefully so USB-only boards without INA219 boot cleanly */
-    esp_err_t probe_err = i2c_master_probe(bus, CONFIG_SMARTBIN_INA219_I2C_ADDR, INA219_I2C_TIMEOUT_MS);
-    if (probe_err != ESP_OK) {
-        ESP_LOGW(TAG, "INA219 not detected at 0x%02X (%s) — battery SoC telemetry disabled",
-                 CONFIG_SMARTBIN_INA219_I2C_ADDR, esp_err_to_name(probe_err));
+    /* Give INA219 power rail a brief settle window, then probe with retries */
+    uint16_t detected_addr = 0;
+    esp_err_t probe_err = ESP_ERR_NOT_FOUND;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        probe_err = i2c_master_probe(bus, CONFIG_SMARTBIN_INA219_I2C_ADDR, INA219_I2C_TIMEOUT_MS);
+        if (probe_err == ESP_OK) {
+            detected_addr = CONFIG_SMARTBIN_INA219_I2C_ADDR;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    if (detected_addr == 0) {
+        /* Scan I2C_NUM_0 for diagnostics & auto-detect alternate INA219 addresses (0x40..0x4F) */
+        ESP_LOGW(TAG, "INA219 not detected at 0x%02X (%s); scanning I2C_NUM_0 (SDA=%d, SCL=%d)...",
+                 CONFIG_SMARTBIN_INA219_I2C_ADDR, esp_err_to_name(probe_err),
+                 CONFIG_SMARTBIN_OLED_SDA_GPIO, CONFIG_SMARTBIN_OLED_SCL_GPIO);
+        for (uint16_t addr = 0x08; addr <= 0x77; addr++) {
+            if (i2c_master_probe(bus, addr, 30) == ESP_OK) {
+                ESP_LOGI(TAG, "  I2C device found at 0x%02X", (unsigned)addr);
+                if (detected_addr == 0 && addr >= 0x40 && addr <= 0x4F) {
+                    detected_addr = addr;
+                }
+            }
+        }
+    }
+
+    if (detected_addr == 0) {
+        ESP_LOGW(TAG, "No INA219 found in 0x40..0x4F — battery SoC telemetry disabled");
         oled_hud_set_battery_state(false, 0, 0.0f, false, false);
         return ESP_OK;
     }
 
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = CONFIG_SMARTBIN_INA219_I2C_ADDR,
+        .device_address = detected_addr,
         .scl_speed_hz = INA219_I2C_FREQ_HZ,
     };
     esp_err_t err = i2c_master_bus_add_device(bus, &dev_cfg, &s_ina_dev);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "i2c_master_bus_add_device(INA219) failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "i2c_master_bus_add_device(INA219 0x%02X) failed: %s",
+                 (unsigned)detected_addr, esp_err_to_name(err));
         return err;
     }
 
@@ -334,7 +359,8 @@ esp_err_t battery_ina219_start(uint16_t capacity_mah, uint8_t low_pct)
         err = ina219_write_reg(INA219_REG_CONFIG, INA219_CFG_ACTIVE);
     }
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "INA219 register setup failed (%s) — disabling monitor", esp_err_to_name(err));
+        ESP_LOGW(TAG, "INA219 @ 0x%02X register setup failed (%s) — disabling monitor",
+                 (unsigned)detected_addr, esp_err_to_name(err));
         return ESP_OK;
     }
 
@@ -379,7 +405,7 @@ esp_err_t battery_ina219_start(uint16_t capacity_mah, uint8_t low_pct)
         oled_hud_set_battery_state(true, soc_pct, s_filtered_v, charging, low_batt);
 
         ESP_LOGI(TAG, "INA219 @ 0x%02X (R=%d mOhm, cal=%" PRIu16 ") | Init: %.2fV, %.1fmA, SoC=%u%% (%u mAh)",
-                 CONFIG_SMARTBIN_INA219_I2C_ADDR, CONFIG_SMARTBIN_INA219_SHUNT_MOHM,
+                 (unsigned)detected_addr, CONFIG_SMARTBIN_INA219_SHUNT_MOHM,
                  cal_val, s_filtered_v, init_curr, (unsigned)soc_pct, (unsigned)capacity_mah);
     }
 
