@@ -220,7 +220,7 @@ flowchart LR
         FONT["5x7 ASCII Font + Primitives"]
         MODAL["Popup Modal Overlay Renderer"]
         COMP["1024-Byte SRAM Composite Buffer"]
-        I2C["400 kHz I2C Master (SCL 6, SDA 7)"]
+        I2C["Shared I2C_NUM_0 (SCL 6, SDA 7, 200 kHz default)"]
 
         BOOT --> COMP
         PSRAM --> COMP
@@ -270,7 +270,7 @@ void oled_hud_show_warning(oled_warn_code_t code, const char *line1, const char 
 1. **Layer 0 (Boot Override)**: During the first `1.8 seconds` after boot, renders `SCREEN_BOOT_SPLASH` into `s_composite_fb[1024]`.
 2. **Layer 1 (Base Viewport + HUD Bars)**: Copies `oled_hud_state_t` and renders the active screen (`IDLE_HUD`, `LID_ACTIVE`, `MEASURING`, `FULL_ALERT`, or `BLE_SETUP`) into `s_composite_fb[1024]`.
 3. **Layer 2 (Popup Warning Modal Overlay)**: If `esp_timer_get_time() < s_modal_expire_us`, clears the $112 \times 44\text{ px}$ center box in `s_composite_fb`, draws the 1-bit border + 2px drop shadow, renders the inverted warning header, draws `line1` / `line2`, and draws the remaining modal duration bar.
-4. **I2C Burst Flush**: Transmits the 8 pages (`1024 bytes`) over `400 kHz` I2C (`~22 ms` bus time), sleeping for the remainder of the frame tick via `vTaskDelayUntil()`.
+4. **I2C Burst Flush**: Acquires the shared `I2C_NUM_0` mutex per page (`smartbin_i2c_lock()`) and transmits the 8 pages (`1024 bytes`) at `CONFIG_SMARTBIN_OLED_I2C_FREQ_HZ` (`200 kHz` default, `~48 ms` bus time, configurable `50–400 kHz`), sleeping for the remainder of the frame tick via `vTaskDelayUntil()`. Includes `0x3C`/`0x3D` auto-fallback and `5 s` automatic bus-reset re-initialization on consecutive I2C errors.
 
 ---
 

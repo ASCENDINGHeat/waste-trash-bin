@@ -29,6 +29,6 @@ Complete engineering and architectural reference for **W.A.S.T.E.** (**Waste Aut
 - **PIR Motion Sensor (`HC-SR501`)**: `OUT -> GPIO 2` (`RTC_GPIO2`)
 - **Ultrasonic Sensor (`HC-SR04`)**: `TRIG -> GPIO 5`, `ECHO -> GPIO 18` ($10\text{ cm} = 100\%$, $30\text{ cm} = 0\%$)
 - **Micro Servo (`SG90`)**: `PWM -> GPIO 21` (50 Hz 14-bit LEDC)
-- **I2C OLED (`SSD1306` / `SH1106`)**: `SCL -> GPIO 6`, `SDA -> GPIO 7` (400 kHz `esp_driver_i2c`, Core 1 GIF Engine)
+- **Shared I2C Bus (`I2C_NUM_0`)**: `SCL -> GPIO 6`, `SDA -> GPIO 7` — OLED (`SSD1306` / `SH1106`, `0x3C`/`0x3D`, `200 kHz` default) + `INA219` 1S battery monitor (`0x40..0x4F`, `100/50 kHz`, `2400 mAh` default)
 - **Onboard Status RGB LED (`WS2812B`)**: `GPIO 48` (RMT `led_strip`)
 - **Onboard Provision Button (`BOOT`)**: `GPIO 0` (Short press = Enable BLE + `[i] BLE & STATUS` modal; 3s hold = Countdown & Wi-Fi NVS reset)

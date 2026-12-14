@@ -45,7 +45,7 @@ Designed from the ground up to eliminate common failure modes of consumer "smart
 - **Priority 3 — Direct BLE GATT Provisioning & Failover (`NimBLE`)**: Advertises custom BLE GATT service (`0xFF00`–`0xFF07`) on first boot, whenever Wi-Fi drops, or via the dedicated Core 0 **`BOOT` (`GPIO 0`)** task (`boot_btn_task`: short press enables BLE advertising & displays `[i] BLE & STATUS` on OLED; 3-second hold shows a live `Reset WiFi: X.Xs` countdown then wipes Wi-Fi NVS). Characteristic `0xFF07` supports 244-byte chunked `.wbin` animation streaming with real-time OLED upload progress HUD display.
 
 ### 4. Dedicated `Core 1` OLED HUD & Custom `.wbin` Animation Engine
-- **100% Decoupled Visual Pipeline**: Pinned exclusively to **Xtensa LX7 `Core 1`**, rendering a context-aware Smart HUD ($128 \times 64$, `SCL = GPIO 6`, `SDA = GPIO 7` @ `400 kHz` I2C) composited over animated frames directly from **8 MB Octal PSRAM** with zero frame drops during network or sensor operations.
+- **100% Decoupled Visual Pipeline**: Pinned exclusively to **Xtensa LX7 `Core 1`**, rendering a context-aware Smart HUD ($128 \times 64$, `SCL = GPIO 6`, `SDA = GPIO 7` @ `200 kHz` default I2C, configurable `50–400 kHz`, `0x3C`/`0x3D` fallback) composited over animated frames directly from **8 MB Octal PSRAM** with zero frame drops during network or sensor operations.
 - **1 MB Dedicated Animation Partition (`anim_data`)**: Aligned 1 MB Flash partition (`subtype 0x99 @ 0x310000`) stores custom `.wbin` (`WGF1`) animations (up to 512 frames, 5–30 FPS). Validates magic, bounds, and IEEE 802.3 CRC32 before flash commit.
 - **Dynamic PSRAM Caching & Instant Mascot Fallback**: Dynamically loads `.wbin` frames into 8 MB Octal PSRAM at boot. In the event of empty flash, CRC mismatch, or user reset, seamlessly falls back to the pre-rendered 85-frame Hololive Risu / Dancing Cat mascot (`dancing_cat_frames.h`).
 - **Live Upload Progress HUD**: Visual overlay bar (`"UPLOADING GIF: XX%"`) with transport badge (`LAN`, `BLE`, or `MQTT`) rendered live on Core 1 during animation transfers.
@@ -103,8 +103,9 @@ flowchart TD
 | **Distance Sensor** | `HC-SR04` Ultrasonic | `TRIG` | **`GPIO 5`** | $10\text{ }\mu\text{s}$ trigger pulse output |
 | **Distance Sensor** | `HC-SR04` Ultrasonic | `ECHO` | **`GPIO 18`** | Pulse-width input ($10\text{ cm} = 100\%$, $30\text{ cm} = 0\%$) |
 | **Lid Actuator** | `SG90` Micro Servo | `PWM` | **`GPIO 21`** | 50 Hz 14-bit LEDC PWM with auto-detach |
-| **OLED Display** | $128 \times 64$ I2C OLED | `SCL` | **`GPIO 6`** | 400 kHz `esp_driver_i2c` Master Clock |
-| **OLED Display** | $128 \times 64$ I2C OLED | `SDA` | **`GPIO 7`** | 400 kHz `esp_driver_i2c` Master Data |
+| **OLED Display** | $128 \times 64$ I2C OLED | `SCL` | **`GPIO 6`** | Shared `I2C_NUM_0` Clock (`200 kHz` default, `0x3C`/`0x3D` fallback) |
+| **OLED Display** | $128 \times 64$ I2C OLED | `SDA` | **`GPIO 7`** | Shared `I2C_NUM_0` Data (`200 kHz` default, `0x3C`/`0x3D` fallback) |
+| **Battery Monitor** | `INA219` (`R100` Shunt) | `SCL`/`SDA` | **`GPIO 6`/`7`** | Shared `I2C_NUM_0` (`0x40`..`0x4F`, `100/50 kHz`, `2400 mAh` 1S default) |
 | **Status LED** | Onboard `WS2812B` | `DIN` | **`GPIO 48`** | RMT `espressif/led_strip` (bridge `RGB` pad on board) |
 | **Provision Button** | Onboard `BOOT` Key | `BTN` | **`GPIO 0`** | Short press = Enable BLE + info modal; 3s hold = Countdown & Wi-Fi reset |
 | **5V Power Gate** | Boost `EN` / MOSFET | `EN` | **`GPIO 4`** *(optional)* | Cuts 5V idle draw during Deep Sleep |
