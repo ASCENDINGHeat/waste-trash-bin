@@ -100,6 +100,16 @@ menu "W.A.S.T.E. Configuration (YD-ESP32-23 N16R8)"
             hex "OLED 7-bit I2C Address"
             default 0x3C
 
+        config SMARTBIN_OLED_I2C_FREQ_HZ
+            int "OLED I2C Clock Speed (Hz)"
+            range 50000 400000
+            default 200000
+            help
+                I2C clock speed for the 128x64 OLED display on shared I2C_NUM_0.
+                Default 200 kHz balances 15 FPS smoothness and signal integrity on
+                shared/breadboard wiring. Use 100000 for long/noisy wires or 400000
+                when external 4.7 kOhm pull-up resistors are present.
+
         config SMARTBIN_OLED_FPS
             int "OLED Dancing Cat Animation Frame Rate (FPS)"
             range 5 40
@@ -136,9 +146,10 @@ menu "W.A.S.T.E. Configuration (YD-ESP32-23 N16R8)"
         config SMARTBIN_BATT_CAPACITY_MAH
             int "Nominal 1S Battery Capacity (mAh)"
             range 100 20000
-            default 1000
+            default 2400
             help
-                Nominal capacity of the 1S Li-ion / LiPo cell used for coulomb counting.
+                Nominal usable capacity of the 1S Li-ion / LiPo cell used for coulomb counting
+                (e.g., ~2400 mAh for a Samsung INR18650-25R).
 
         config SMARTBIN_BATT_LOW_PCT
             int "Low Battery Warning Threshold (%)"

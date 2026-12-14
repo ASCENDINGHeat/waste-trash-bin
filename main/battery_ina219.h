@@ -28,7 +28,7 @@ typedef struct {
  *        Gracefully degrades (returns ESP_OK with present=false) if the sensor
  *        is not connected.
  *
- * @param capacity_mah Nominal 1S cell capacity in mAh (e.g., 1000)
+ * @param capacity_mah Nominal 1S cell capacity in mAh (e.g., 2400 for INR18650-25R)
  * @param low_pct      Low-battery warning threshold in percent (e.g., 15)
  */
 esp_err_t battery_ina219_start(uint16_t capacity_mah, uint8_t low_pct);
