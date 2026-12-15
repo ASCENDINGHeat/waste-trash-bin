@@ -69,7 +69,8 @@
 
 | Feature | Status | Verified Code Location | Documentation Reference |
 | :--- | :--- | :--- | :--- |
-| **`400 kHz` I2C Master OLED Driver (`SCL = GPIO 6`, `SDA = GPIO 7`)** | **Implemented** | [`oled_dancing_cat.c`](../main/oled_dancing_cat.c) (`oled_hw_init`) | [01-hardware-and-pinout.md](./01-hardware-and-pinout.md), [02-functional-specification.md](./02-functional-specification.md) |
+| **Shared `I2C_NUM_0` Master Bus + OLED Driver (`SCL = GPIO 6`, `SDA = GPIO 7`, `200 kHz` default, `0x3C`/`0x3D` fallback)** | **Implemented** | [`i2c_bus.c`](../main/i2c_bus.c), [`oled_dancing_cat.c`](../main/oled_dancing_cat.c) (`oled_hw_init`) | [01-hardware-and-pinout.md](./01-hardware-and-pinout.md), [02-functional-specification.md](./02-functional-specification.md) |
+| **1S Battery SoC Monitor (`INA219` `0x40..0x4F`, `100/50 kHz`, `2400 mAh` default, runtime recovery)** | **Implemented** | [`battery_ina219.c`](../main/battery_ina219.c), [`i2c_bus.c`](../main/i2c_bus.c) | [01-hardware-and-pinout.md](./01-hardware-and-pinout.md), [04-power-management-and-battery.md](./04-power-management-and-battery.md) |
 | **85-Frame Hololive Risu Animation Streamed from 8 MB Octal PSRAM (`15 FPS`)** | **Implemented** | [`oled_dancing_cat.c`](../main/oled_dancing_cat.c), [`dancing_cat_frames.h`](../main/dancing_cat_frames.h) | [02-functional-specification.md](./02-functional-specification.md) |
 | **Display Sleep Timeout (`0xAE` OFF / `0xAF` Wake on Activity)** | **Implemented** | [`oled_dancing_cat.c`](../main/oled_dancing_cat.c) (`oled_dancing_cat_set_sleep_timeout`) | [04-power-management-and-battery.md](./04-power-management-and-battery.md) |
 | **5x7 ASCII Font & Compositor Buffer (`oled_font5x7.h`, `s_composite_fb[1024]`)** | **Implemented** | [`oled_font5x7.h`](../main/oled_font5x7.h), [`oled_dancing_cat.c`](../main/oled_dancing_cat.c) | [07-smart-oled-hud-and-ui.md](./07-smart-oled-hud-and-ui.md) (§ 5–6) |

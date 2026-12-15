@@ -7,6 +7,8 @@ idf_component_register(
         "ultrasonic_hcsr04.c"
         "rgb_status.c"
         "oled_dancing_cat.c"
+        "i2c_bus.c"
+        "battery_ina219.c"
         "net_ble_mqtt.c"
         "trash_bin_fsm.c"
         "anim_storage.c"

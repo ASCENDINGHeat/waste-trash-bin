@@ -71,7 +71,13 @@ Built using the `espressif/cjson` managed component:
   "lid_state": "closed",
   "open_cycles": 42,
   "wifi_rssi": -58,
-  "uptime_s": 3600
+  "uptime_s": 3600,
+  "battery_present": true,
+  "battery_pct": 84,
+  "battery_v": 3.92,
+  "battery_ma": 142.5,
+  "battery_charging": false,
+  "battery_low": false
 }
 ```
 - `"trigger"` values: `"lid_close"`, `"periodic"`, `"remote_cmd"`, or `"boot"`.
@@ -93,7 +99,7 @@ Built using the `espressif/cjson` managed component:
   ```json
   {"cmd": "reset_anim"}
   ```
-- **Update calibration thresholds, periodic interval, and OLED HUD style (persisted to NVS)**:
+- **Update calibration thresholds, periodic interval, battery settings, and OLED HUD style (persisted to NVS)**:
   ```json
   {
     "cmd": "configure",
@@ -101,7 +107,9 @@ Built using the `espressif/cjson` managed component:
     "empty_cm": 30.0,
     "periodic_interval_s": 900,
     "oled_sleep_timeout_s": 60,
-    "oled_ui_mode": "hud_mascot"
+    "oled_ui_mode": "hud_mascot",
+    "batt_capacity_mah": 1000,
+    "batt_low_pct": 15
   }
   ```
 
@@ -245,16 +253,26 @@ The embedded HTTP server operates on port 80 and is launched automatically upon 
 1. **`GET /api/status` Response**:
    ```json
    {
+     "status": "ok",
      "device_id": "smartbin_s3_a1b2c3",
-     "fill_percent": 42,
-     "distance_cm": 21.6,
-     "lid_state": "closed",
-     "open_cycles": 42,
+     "ip": "192.168.1.42",
      "wifi_rssi": -58,
      "uptime_s": 3600,
-     "has_custom_anim": true,
-     "active_anim_frames": 85,
-     "active_fps": 15
+     "open_cycles": 42,
+     "anim_custom": true,
+     "anim_source": "custom",
+     "anim_frames": 85,
+     "periodic_interval_s": 900,
+     "oled_sleep_timeout_s": 60,
+     "oled_ui_mode": 0,
+     "battery_present": true,
+     "battery_pct": 84,
+     "battery_v": 3.92,
+     "battery_ma": 142.5,
+     "battery_charging": false,
+     "battery_low": false,
+     "batt_capacity_mah": 1000,
+     "batt_low_pct": 15
    }
    ```
 
@@ -278,7 +296,9 @@ The embedded HTTP server operates on port 80 and is launched automatically upon 
      "empty_cm": 30.0,
      "periodic_interval_s": 900,
      "oled_sleep_timeout_s": 60,
-     "oled_ui_mode": "hud_mascot"
+     "oled_ui_mode": "hud_mascot",
+     "batt_capacity_mah": 1000,
+     "batt_low_pct": 15
    }
    ```
 

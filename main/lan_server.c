@@ -1,6 +1,7 @@
 #include "lan_server.h"
 #include "anim_storage.h"
 #include "oled_dancing_cat.h"
+#include "battery_ina219.h"
 #include "trash_bin_fsm.h"
 #include "servo_sg90.h"
 #include "app_config.h"
@@ -80,6 +81,8 @@ static esp_err_t api_status_get_handler(httpd_req_t *req)
     uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
     bool is_custom = oled_dancing_cat_is_custom_anim();
     uint16_t num_frames = oled_dancing_cat_get_num_frames();
+    battery_status_t batt;
+    battery_ina219_get_status(&batt);
 
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
@@ -98,6 +101,14 @@ static esp_err_t api_status_get_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "periodic_interval_s", cfg->periodic_interval_s);
     cJSON_AddNumberToObject(root, "oled_sleep_timeout_s", cfg->oled_sleep_timeout_s);
     cJSON_AddNumberToObject(root, "oled_ui_mode", cfg->oled_ui_mode);
+    cJSON_AddBoolToObject(root, "battery_present", batt.present);
+    cJSON_AddNumberToObject(root, "battery_pct", batt.soc_pct);
+    cJSON_AddNumberToObject(root, "battery_v", ((int)(batt.voltage_v * 100.0f + 0.5f)) / 100.0);
+    cJSON_AddNumberToObject(root, "battery_ma", ((int)(batt.current_ma * 10.0f + (batt.current_ma >= 0.0f ? 0.5f : -0.5f))) / 10.0);
+    cJSON_AddBoolToObject(root, "battery_charging", batt.charging);
+    cJSON_AddBoolToObject(root, "battery_low", batt.low_battery);
+    cJSON_AddNumberToObject(root, "batt_capacity_mah", cfg->batt_capacity_mah);
+    cJSON_AddNumberToObject(root, "batt_low_pct", cfg->batt_low_pct);
 
     char *json_out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -350,6 +361,8 @@ static esp_err_t api_config_post_handler(httpd_req_t *req)
     const cJSON *oled_s = cJSON_GetObjectItemCaseSensitive(root, "oled_sleep_timeout_s");
     const cJSON *ui_mode = cJSON_GetObjectItemCaseSensitive(root, "oled_ui_mode");
     const cJSON *hold_s = cJSON_GetObjectItemCaseSensitive(root, "hold_open_s");
+    const cJSON *batt_cap = cJSON_GetObjectItemCaseSensitive(root, "batt_capacity_mah");
+    const cJSON *batt_low = cJSON_GetObjectItemCaseSensitive(root, "batt_low_pct");
 
     if (cJSON_IsNumber(full_cm) && full_cm->valuedouble > 1.0) {
         cfg->full_dist_cm = (float)full_cm->valuedouble;
@@ -367,6 +380,15 @@ static esp_err_t api_config_post_handler(httpd_req_t *req)
     }
     if (cJSON_IsNumber(hold_s) && hold_s->valueint >= 1 && hold_s->valueint <= 60) {
         cfg->hold_open_s = (uint8_t)hold_s->valueint;
+    }
+    if (cJSON_IsNumber(batt_cap) && batt_cap->valueint >= 100 && batt_cap->valueint <= 20000) {
+        cfg->batt_capacity_mah = (uint16_t)batt_cap->valueint;
+    }
+    if (cJSON_IsNumber(batt_low) && batt_low->valueint >= 5 && batt_low->valueint <= 50) {
+        cfg->batt_low_pct = (uint8_t)batt_low->valueint;
+    }
+    if (cJSON_IsNumber(batt_cap) || cJSON_IsNumber(batt_low)) {
+        battery_ina219_update_config(cfg->batt_capacity_mah, cfg->batt_low_pct);
     }
     if (cJSON_IsString(ui_mode) && ui_mode->valuestring != NULL) {
         if (strcmp(ui_mode->valuestring, "split_dashboard") == 0) {

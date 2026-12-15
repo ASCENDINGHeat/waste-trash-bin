@@ -1,4 +1,5 @@
 #include "power_mgr.h"
+#include "battery_ina219.h"
 #include <inttypes.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
@@ -67,6 +68,9 @@ void power_mgr_enter_deep_sleep(uint32_t periodic_interval_s)
 {
     ESP_LOGI(TAG, "Preparing Deep Sleep: PIR ext0 wakeup on GPIO %d + Timer %" PRIu32 "s",
              CONFIG_SMARTBIN_PIR_GPIO, periodic_interval_s);
+
+    /* Put INA219 into power-down mode (<15 uA) before sleeping */
+    battery_ina219_power_down();
 
     /* Gate off the 5V rail (SG90 + HC-SR04) during Deep Sleep to save battery */
     power_mgr_set_5v_rail(false);

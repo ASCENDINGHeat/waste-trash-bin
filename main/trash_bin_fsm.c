@@ -4,6 +4,7 @@
 #include "ultrasonic_hcsr04.h"
 #include "rgb_status.h"
 #include "oled_dancing_cat.h"
+#include "battery_ina219.h"
 #include "net_ble_mqtt.h"
 #include "power_mgr.h"
 #include <stdio.h>
@@ -108,15 +109,24 @@ static void execute_measurement_and_publish(smartbin_trigger_t trigger, smartbin
     oled_hud_set_lid_state(lid_state, 0, 0, false, cfg->open_cycles);
 
     /* Publish telemetry over MQTT (or PSRAM ring buffer) and BLE GATT */
+    battery_status_t batt;
+    battery_ina219_get_status(&batt);
+
     smartbin_telemetry_t telem = {
-        .trigger      = trigger,
-        .fill_percent = fill_pct,
-        .distance_cm  = dist_cm,
-        .full_alert   = full_alert,
-        .lid_state    = lid_state,
-        .open_cycles  = cfg->open_cycles,
-        .wifi_rssi    = net_ble_mqtt_get_rssi(),
-        .uptime_s     = (uint32_t)(esp_timer_get_time() / 1000000ULL),
+        .trigger          = trigger,
+        .fill_percent     = fill_pct,
+        .distance_cm      = dist_cm,
+        .full_alert       = full_alert,
+        .lid_state        = lid_state,
+        .open_cycles      = cfg->open_cycles,
+        .wifi_rssi        = net_ble_mqtt_get_rssi(),
+        .uptime_s         = (uint32_t)(esp_timer_get_time() / 1000000ULL),
+        .battery_present  = batt.present,
+        .battery_pct      = batt.soc_pct,
+        .battery_v        = batt.voltage_v,
+        .battery_ma       = batt.current_ma,
+        .battery_charging = batt.charging,
+        .battery_low      = batt.low_battery,
     };
     net_ble_mqtt_publish_telemetry(&telem);
 }

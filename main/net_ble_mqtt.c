@@ -77,7 +77,7 @@ static uint16_t s_telem_val_handle = 0;
 static uint8_t s_ble_addr_type = BLE_OWN_ADDR_PUBLIC;
 
 /* Live telemetry JSON string for BLE GATT read/notify */
-static char s_latest_telem_json[256] = "{\"status\":\"booting\"}";
+static char s_latest_telem_json[512] = "{\"status\":\"booting\"}";
 static SemaphoreHandle_t s_ringbuf_mux = NULL;
 static smartbin_telemetry_t *s_psram_ringbuf = NULL;
 static size_t s_ring_head = 0;
@@ -145,6 +145,12 @@ static void format_telemetry_json(const smartbin_telemetry_t *t, char *out_buf, 
     cJSON_AddNumberToObject(root, "open_cycles", t->open_cycles);
     cJSON_AddNumberToObject(root, "wifi_rssi", t->wifi_rssi);
     cJSON_AddNumberToObject(root, "uptime_s", t->uptime_s);
+    cJSON_AddBoolToObject(root, "battery_present", t->battery_present);
+    cJSON_AddNumberToObject(root, "battery_pct", t->battery_pct);
+    cJSON_AddNumberToObject(root, "battery_v", ((int)(t->battery_v * 100.0f + 0.5f)) / 100.0);
+    cJSON_AddNumberToObject(root, "battery_ma", ((int)(t->battery_ma * 10.0f + (t->battery_ma >= 0.0f ? 0.5f : -0.5f))) / 10.0);
+    cJSON_AddBoolToObject(root, "battery_charging", t->battery_charging);
+    cJSON_AddBoolToObject(root, "battery_low", t->battery_low);
 
     char *printed = cJSON_PrintUnformatted(root);
     if (printed != NULL) {
@@ -196,7 +202,7 @@ static void mqtt_flush_psram_ringbuf(void)
         return;
     }
     smartbin_telemetry_t item;
-    char json_buf[256];
+    char json_buf[512];
     int flushed = 0;
     while (ringbuf_pop(&item)) {
         format_telemetry_json(&item, json_buf, sizeof(json_buf));
@@ -357,6 +363,8 @@ static void handle_mqtt_cmd_payload(const char *data, int len)
             const cJSON *per_s = cJSON_GetObjectItemCaseSensitive(root, "periodic_interval_s");
             const cJSON *oled_s = cJSON_GetObjectItemCaseSensitive(root, "oled_sleep_timeout_s");
             const cJSON *ui_mode = cJSON_GetObjectItemCaseSensitive(root, "oled_ui_mode");
+            const cJSON *batt_cap = cJSON_GetObjectItemCaseSensitive(root, "batt_capacity_mah");
+            const cJSON *batt_low = cJSON_GetObjectItemCaseSensitive(root, "batt_low_pct");
 
             if (cJSON_IsNumber(full_cm) && full_cm->valuedouble > 1.0) {
                 cfg->full_dist_cm = (float)full_cm->valuedouble;
@@ -370,6 +378,12 @@ static void handle_mqtt_cmd_payload(const char *data, int len)
             if (cJSON_IsNumber(oled_s) && oled_s->valueint >= 0) {
                 cfg->oled_sleep_timeout_s = (uint32_t)oled_s->valueint;
                 oled_dancing_cat_set_sleep_timeout(cfg->oled_sleep_timeout_s);
+            }
+            if (cJSON_IsNumber(batt_cap) && batt_cap->valueint >= 100 && batt_cap->valueint <= 20000) {
+                cfg->batt_capacity_mah = (uint16_t)batt_cap->valueint;
+            }
+            if (cJSON_IsNumber(batt_low) && batt_low->valueint >= 5 && batt_low->valueint <= 50) {
+                cfg->batt_low_pct = (uint8_t)batt_low->valueint;
             }
             if (cJSON_IsString(ui_mode) && ui_mode->valuestring != NULL) {
                 if (strcmp(ui_mode->valuestring, "split_dashboard") == 0) {

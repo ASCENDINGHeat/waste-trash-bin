@@ -44,3 +44,16 @@ For an **$8\text{ MB}$ wear-leveled log partition** ($2\,048\text{ sectors} \tim
 | **Heavy Public / Mall Bin**<br>*(500 opens/day + 1-min timer)* | ~80 / hr | $1\,940\text{ / day}$ | **$\approx 289\text{ years}$** | **$\approx 3\,470\text{ years}$** |
 | **Extreme High-Rate Polling**<br>*(1 log every **5 seconds** 24/7)* | $720\text{ / hr}$ | $17\,280\text{ / day}$ | **$\approx 32.5\text{ years}$** | **$\approx 390\text{ years}$** |
 | **Continuous 1 Hz Flood**<br>*(1 log **every 1 second** 24/7)* | $3\,600\text{ / hr}$ | $86\,400\text{ / day}$ | **$\approx 6.5\text{ years}$** | **$\approx 78\text{ years}$** *(or **$>200\text{ yrs}$** with PSRAM batching)* |
+
+---
+
+## 4. Runtime 1S State of Charge (SoC) Monitoring (`INA219`)
+
+When an `INA219` breakout (`0x40`, `R100` $0.1\text{ }\Omega$ shunt) is wired high-side between the 1S Li-ion cell (`VIN+`) and the 5V boost converter input (`VIN-`) on the shared `I2C_NUM_0` bus (`SCL=GPIO 6`, `SDA=GPIO 7`, powered from `3V3`), `battery_ina219.c` provides real-time State of Charge estimation:
+
+- **Hybrid OCV + Coulomb Counting**:
+  - At boot, the driver averages 4 readings and maps true battery terminal voltage ($V_{\text{bat}} = V_{\text{bus}} + V_{\text{shunt}}$) through a piecewise-linear 1S Li-ion open-circuit curve ($3.00\text{ V} \to 0\%$, $4.20\text{ V} \to 100\%$).
+  - A Core 0 `1 Hz` task EMA-smooths voltage against transient `SG90` servo / Wi-Fi spikes, integrates battery current ($\Delta \text{mAh} = I_{\text{mA}} \cdot \Delta t_{\text{h}}$), and re-anchors at full charge ($V_{\text{bat}} \ge 4.15\text{ V}$ and $I \le 50\text{ mA}$ for $10\text{ s}$) to prevent drift.
+- **Configurable Capacity & Threshold**: `batt_capacity_mah` (default `2400 mAh` for a Samsung INR18650-25R — scaling the `1000 mAh` baseline runtime table above by $\approx 2.4\times$) and `batt_low_pct` (default `15%`) are persisted in NVS and tunable via LAN `POST /api/config`, MQTT, or BLE `0xFF06`.
+- **Resilient Shared-Bus Discovery & Recovery**: Probes `CONFIG_SMARTBIN_INA219_I2C_ADDR` (`0x40`) then `0x40..0x4F`, performs a soft reset (`0x8000`) + `CONFIG`/`CALIBRATION` read-back verification with `100 kHz -> 50 kHz` speed fallback, and runs periodic `15 s` background re-probing and bus-reset recovery if the sensor wakes late or drops out.
+- **Deep Sleep Power-Down**: Before `esp_deep_sleep_start()`, `power_mgr_enter_deep_sleep()` switches the INA219 into power-down mode (`MODE = 0b000`, $< 15\text{ }\mu\text{A}$).

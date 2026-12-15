@@ -13,17 +13,24 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "anim_storage.h"
+#include "i2c_bus.h"
 
 static const char *TAG = "oled_hud";
 
-#define OLED_I2C_PORT           I2C_NUM_0
-#define OLED_I2C_FREQ_HZ        400000
-#define OLED_I2C_TIMEOUT_MS     50
-#define OLED_BOOT_SPLASH_FRAMES 27
-#define OLED_RESULT_HOLD_US     (3000000LL)
+#define OLED_I2C_FREQ_HZ          CONFIG_SMARTBIN_OLED_I2C_FREQ_HZ
+#define OLED_I2C_SCL_WAIT_US      2000
+#define OLED_I2C_TIMEOUT_MS       50
+#define OLED_I2C_LOCK_MS          200
+#define OLED_RECOVERY_INTERVAL_US (5000000LL)
+#define OLED_ERR_REINIT_THRESH    10
+#define OLED_BOOT_SPLASH_FRAMES   27
+#define OLED_RESULT_HOLD_US       (3000000LL)
 
-static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_oled_dev = NULL;
+static uint16_t s_oled_addr = 0;
+static bool s_oled_ready = false;
+static int s_oled_consec_errors = 0;
+static int64_t s_oled_last_recovery_us = 0;
 static uint8_t *s_psram_frames = NULL;
 static uint8_t *s_default_psram_buf = NULL;
 static uint8_t *s_custom_psram_buf = NULL;
@@ -62,6 +69,11 @@ static oled_hud_state_t s_hud_state = {
     .lid_hold_rem_ds = 0,
     .lid_hold_total_ds = 30,
     .pir_active = false,
+    .battery_present = false,
+    .battery_soc_pct = 0,
+    .battery_voltage_v = 0.0f,
+    .battery_charging = false,
+    .battery_low = false,
 };
 
 static oled_warn_code_t s_modal_code = OLED_WARN_NONE;
@@ -70,7 +82,7 @@ static char s_modal_line2[32] = {0};
 static int64_t s_modal_start_us = 0;
 static int64_t s_modal_expire_us = 0;
 
-static esp_err_t oled_send_cmd(uint8_t cmd)
+static esp_err_t oled_send_cmd_locked(uint8_t cmd)
 {
     if (s_oled_dev == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -79,51 +91,101 @@ static esp_err_t oled_send_cmd(uint8_t cmd)
     return i2c_master_transmit(s_oled_dev, buf, sizeof(buf), OLED_I2C_TIMEOUT_MS);
 }
 
+static esp_err_t oled_send_cmd(uint8_t cmd)
+{
+    if (s_oled_dev == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!smartbin_i2c_lock(OLED_I2C_LOCK_MS)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = oled_send_cmd_locked(cmd);
+    smartbin_i2c_unlock();
+    return err;
+}
+
 static esp_err_t oled_send_cmd_list(const uint8_t *cmds, size_t len)
 {
+    if (!smartbin_i2c_lock(OLED_I2C_LOCK_MS)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = ESP_OK;
     for (size_t i = 0; i < len; i++) {
-        esp_err_t err = oled_send_cmd(cmds[i]);
+        err = oled_send_cmd_locked(cmds[i]);
         if (err != ESP_OK) {
-            return err;
+            break;
         }
     }
-    return ESP_OK;
+    smartbin_i2c_unlock();
+    return err;
 }
 
 static void oled_set_hw_invert(bool invert)
 {
     if (s_hw_inverted != invert) {
-        oled_send_cmd(invert ? 0xA7 : 0xA6);
+        if (s_oled_ready) {
+            (void)oled_send_cmd(invert ? 0xA7 : 0xA6);
+        }
         s_hw_inverted = invert;
     }
 }
 
+static void oled_detach_device(void)
+{
+    if (s_oled_dev != NULL) {
+        if (smartbin_i2c_lock(OLED_I2C_LOCK_MS)) {
+            (void)i2c_master_bus_rm_device(s_oled_dev);
+            smartbin_i2c_unlock();
+        }
+        s_oled_dev = NULL;
+    }
+    s_oled_ready = false;
+    s_oled_addr = 0;
+}
+
 static esp_err_t oled_hw_init(void)
 {
-    i2c_master_bus_config_t bus_cfg = {
-        .i2c_port = OLED_I2C_PORT,
-        .sda_io_num = (gpio_num_t)CONFIG_SMARTBIN_OLED_SDA_GPIO,
-        .scl_io_num = (gpio_num_t)CONFIG_SMARTBIN_OLED_SCL_GPIO,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags = {
-            .enable_internal_pullup = true,
-        },
-    };
-    esp_err_t err = i2c_new_master_bus(&bus_cfg, &s_i2c_bus);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "i2c_new_master_bus failed: %s", esp_err_to_name(err));
-        return err;
+    i2c_master_bus_handle_t i2c_bus = smartbin_i2c_bus_get();
+    if (i2c_bus == NULL) {
+        ESP_LOGE(TAG, "Shared I2C bus is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    oled_detach_device();
+
+    /* Probe configured OLED address first, then alternate 0x3C <-> 0x3D */
+    uint16_t primary_addr = CONFIG_SMARTBIN_OLED_I2C_ADDR;
+    uint16_t alt_addr = (primary_addr == 0x3C) ? 0x3D : 0x3C;
+    uint16_t target_addr = 0;
+
+    if (smartbin_i2c_probe(primary_addr, OLED_I2C_TIMEOUT_MS) == ESP_OK) {
+        target_addr = primary_addr;
+    } else if (smartbin_i2c_probe(alt_addr, OLED_I2C_TIMEOUT_MS) == ESP_OK) {
+        target_addr = alt_addr;
+        ESP_LOGI(TAG, "OLED auto-detected at alternate address 0x%02X", (unsigned)target_addr);
+    } else {
+        ESP_LOGW(TAG, "OLED not detected at 0x%02X or 0x%02X — check wiring on SDA=%d, SCL=%d",
+                 (unsigned)primary_addr, (unsigned)alt_addr,
+                 CONFIG_SMARTBIN_OLED_SDA_GPIO, CONFIG_SMARTBIN_OLED_SCL_GPIO);
+        return ESP_ERR_NOT_FOUND;
     }
 
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = CONFIG_SMARTBIN_OLED_I2C_ADDR,
+        .device_address = target_addr,
         .scl_speed_hz = OLED_I2C_FREQ_HZ,
+        .scl_wait_us = OLED_I2C_SCL_WAIT_US,
     };
-    err = i2c_master_bus_add_device(s_i2c_bus, &dev_cfg, &s_oled_dev);
+
+    esp_err_t err = ESP_ERR_TIMEOUT;
+    if (smartbin_i2c_lock(OLED_I2C_LOCK_MS)) {
+        err = i2c_master_bus_add_device(i2c_bus, &dev_cfg, &s_oled_dev);
+        smartbin_i2c_unlock();
+    }
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "i2c_master_bus_add_device failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "i2c_master_bus_add_device(OLED 0x%02X) failed: %s",
+                 (unsigned)target_addr, esp_err_to_name(err));
+        s_oled_dev = NULL;
         return err;
     }
 
@@ -146,37 +208,76 @@ static esp_err_t oled_hw_init(void)
         0xAF        /* Display ON */
     };
 
-    err = oled_send_cmd_list(init_cmds, sizeof(init_cmds));
+    for (int attempt = 0; attempt < 3; attempt++) {
+        err = oled_send_cmd_list(init_cmds, sizeof(init_cmds));
+        if (err == ESP_OK) {
+            break;
+        }
+        (void)smartbin_i2c_bus_reset();
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "OLED I2C init at 0x%02X failed (%s) — check wiring on SDA=%d, SCL=%d",
-                 CONFIG_SMARTBIN_OLED_I2C_ADDR, esp_err_to_name(err),
+                 (unsigned)target_addr, esp_err_to_name(err),
                  CONFIG_SMARTBIN_OLED_SDA_GPIO, CONFIG_SMARTBIN_OLED_SCL_GPIO);
+        oled_detach_device();
         return err;
     }
 
-    ESP_LOGI(TAG, "128x64 I2C OLED initialized at 0x%02X (SDA=GPIO %d, SCL=GPIO %d, 400 kHz)",
-             CONFIG_SMARTBIN_OLED_I2C_ADDR,
+    s_oled_addr = target_addr;
+    s_oled_ready = true;
+    s_oled_consec_errors = 0;
+    s_hw_inverted = false;
+
+    ESP_LOGI(TAG, "128x64 I2C OLED initialized at 0x%02X (SDA=GPIO %d, SCL=GPIO %d, %d Hz)",
+             (unsigned)target_addr,
              CONFIG_SMARTBIN_OLED_SDA_GPIO,
-             CONFIG_SMARTBIN_OLED_SCL_GPIO);
+             CONFIG_SMARTBIN_OLED_SCL_GPIO,
+             OLED_I2C_FREQ_HZ);
     return ESP_OK;
 }
 
 static void oled_flush_frame(const uint8_t *frame_buf)
 {
-    if (s_oled_dev == NULL || frame_buf == NULL) {
+    if (!s_oled_ready || s_oled_dev == NULL || frame_buf == NULL) {
         return;
     }
 
     uint8_t page_tx[1 + OLED_WIDTH];
     page_tx[0] = 0x40; /* Control byte 0x40 = GDDRAM data stream */
 
+    esp_err_t frame_err = ESP_OK;
     for (uint8_t page = 0; page < OLED_PAGES; page++) {
-        oled_send_cmd((uint8_t)(0xB0U | page));
-        oled_send_cmd(0x00U);
-        oled_send_cmd(0x10U);
-
         memcpy(&page_tx[1], &frame_buf[page * OLED_WIDTH], OLED_WIDTH);
-        i2c_master_transmit(s_oled_dev, page_tx, sizeof(page_tx), OLED_I2C_TIMEOUT_MS);
+
+        if (!smartbin_i2c_lock(OLED_I2C_LOCK_MS)) {
+            frame_err = ESP_ERR_TIMEOUT;
+            break;
+        }
+
+        esp_err_t err = oled_send_cmd_locked((uint8_t)(0xB0U | page));
+        if (err == ESP_OK) {
+            err = oled_send_cmd_locked(0x00U);
+        }
+        if (err == ESP_OK) {
+            err = oled_send_cmd_locked(0x10U);
+        }
+        if (err == ESP_OK) {
+            err = i2c_master_transmit(s_oled_dev, page_tx, sizeof(page_tx), OLED_I2C_TIMEOUT_MS);
+        }
+        smartbin_i2c_unlock();
+
+        if (err != ESP_OK) {
+            frame_err = err;
+            break;
+        }
+    }
+
+    if (frame_err != ESP_OK) {
+        s_oled_consec_errors++;
+    } else {
+        s_oled_consec_errors = 0;
     }
 }
 
@@ -205,6 +306,22 @@ static const char *trigger_short_name(smartbin_trigger_t t)
     }
 }
 
+static void draw_battery_icon(uint8_t *fb, int x, int y, uint8_t soc_pct)
+{
+    /* 11x7 outer body + 2x3 positive terminal nub on the right */
+    oled_fb_draw_rect(fb, x, y, 11, 7, true);
+    oled_fb_fill_rect(fb, x + 11, y + 2, 2, 3, true);
+
+    /* Inner fill bar: max 7px wide (x+2..x+8), 3px tall (y+2..y+4) */
+    int fill_w = ((int)soc_pct * 7 + 50) / 100;
+    if (fill_w > 7) {
+        fill_w = 7;
+    }
+    if (fill_w > 0) {
+        oled_fb_fill_rect(fb, x + 2, y + 2, fill_w, 3, true);
+    }
+}
+
 static void draw_hud_chrome(uint8_t *fb, const oled_hud_state_t *st, const char *mode_tag)
 {
     char net_buf[24];
@@ -216,9 +333,26 @@ static void draw_hud_chrome(uint8_t *fb, const oled_hud_state_t *st, const char 
     memset(&fb[7 * OLED_FB_WIDTH], 0x00, OLED_FB_WIDTH);
 
     format_net_badge(st, net_buf, sizeof(net_buf));
-    snprintf(top_line, sizeof(top_line), "%-9.9s %-6.6s %3u%%",
-             net_buf, mode_tag, (unsigned)st->fill_percent);
-    oled_fb_draw_text(fb, 1, 0, top_line, true, 1);
+    if (st->battery_present) {
+        snprintf(top_line, sizeof(top_line), "%-8.8s", net_buf);
+        oled_fb_draw_text(fb, 1, 0, top_line, true, 1);
+        snprintf(top_line, sizeof(top_line), "%-6.6s", mode_tag);
+        oled_fb_draw_text(fb, 50, 0, top_line, true, 1);
+
+        draw_battery_icon(fb, 88, 0, st->battery_soc_pct);
+        if (st->battery_charging && st->battery_soc_pct < 100U) {
+            snprintf(top_line, sizeof(top_line), "+%2u%%", (unsigned)st->battery_soc_pct);
+        } else if (st->battery_charging) {
+            snprintf(top_line, sizeof(top_line), "CHG!");
+        } else {
+            snprintf(top_line, sizeof(top_line), "%3u%%", (unsigned)st->battery_soc_pct);
+        }
+        oled_fb_draw_text(fb, 103, 0, top_line, true, 1);
+    } else {
+        snprintf(top_line, sizeof(top_line), "%-9.9s %-6.6s %3u%%",
+                 net_buf, mode_tag, (unsigned)st->fill_percent);
+        oled_fb_draw_text(fb, 1, 0, top_line, true, 1);
+    }
 
     snprintf(bot_line, sizeof(bot_line), "%4.1fcm", st->distance_cm);
     oled_fb_draw_text(fb, 1, 57, bot_line, true, 1);
@@ -523,6 +657,7 @@ static void render_warning_modal_overlay(uint8_t *fb, oled_warn_code_t code,
         case OLED_WARN_WIFI_FAILOVER:     title = "[!] WIFI OFFLINE"; break;
         case OLED_WARN_WIFI_RESET:        title = "[i] WIFI CLEARED"; break;
         case OLED_WARN_BLE_ACTIVE:        title = "[i] BLE & STATUS"; break;
+        case OLED_WARN_LOW_BATTERY:       title = "[!] LOW BATTERY"; break;
         default: break;
     }
 
@@ -671,6 +806,18 @@ static void oled_anim_task(void *arg)
         if (modal_code != OLED_WARN_NONE && now_us < modal_expire) {
             render_warning_modal_overlay(s_composite_fb, modal_code, modal_l1, modal_l2,
                                          now_us, modal_start, modal_expire);
+        }
+
+        if (!s_oled_ready || s_oled_consec_errors >= OLED_ERR_REINIT_THRESH) {
+            if ((now_us - s_oled_last_recovery_us) >= OLED_RECOVERY_INTERVAL_US) {
+                s_oled_last_recovery_us = now_us;
+                if (s_oled_consec_errors >= OLED_ERR_REINIT_THRESH) {
+                    ESP_LOGW(TAG, "OLED @ 0x%02X had %d consecutive I2C errors — resetting bus & re-initializing",
+                             (unsigned)s_oled_addr, s_oled_consec_errors);
+                }
+                (void)smartbin_i2c_bus_reset();
+                (void)oled_hw_init();
+            }
         }
 
         oled_flush_frame(s_composite_fb);
@@ -823,6 +970,18 @@ void oled_hud_set_lid_state(smartbin_lid_state_t lid_state, uint16_t hold_rem_ds
     s_hud_state.lid_hold_total_ds = hold_total_ds;
     s_hud_state.pir_active = pir_active;
     s_hud_state.open_cycles = open_cycles;
+    taskEXIT_CRITICAL(&s_hud_mux);
+}
+
+void oled_hud_set_battery_state(bool present, uint8_t soc_pct, float voltage_v,
+                                bool charging, bool low_battery)
+{
+    taskENTER_CRITICAL(&s_hud_mux);
+    s_hud_state.battery_present = present;
+    s_hud_state.battery_soc_pct = (soc_pct > 100U) ? 100U : soc_pct;
+    s_hud_state.battery_voltage_v = voltage_v;
+    s_hud_state.battery_charging = charging;
+    s_hud_state.battery_low = low_battery;
     taskEXIT_CRITICAL(&s_hud_mux);
 }
 
