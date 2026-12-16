@@ -109,7 +109,7 @@ esp_err_t smartbin_i2c_probe(uint16_t addr, int timeout_ms)
     }
 
     esp_err_t err = i2c_master_probe(bus, addr, timeout_ms);
-    if (err != ESP_OK) {
+    if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
         (void)i2c_master_bus_reset(bus);
         vTaskDelay(pdMS_TO_TICKS(SMARTBIN_I2C_RESET_WAIT_MS));
     }

@@ -132,6 +132,7 @@ menu "W.A.S.T.E. Configuration (YD-ESP32-23 N16R8)"
 
         config SMARTBIN_INA219_I2C_ADDR
             hex "INA219 7-bit I2C Address (shared on I2C_NUM_0)"
+            range 0x40 0x4F
             default 0x40
             help
                 Default 7-bit I2C address for INA219 breakout with A0 and A1 open is 0x40.

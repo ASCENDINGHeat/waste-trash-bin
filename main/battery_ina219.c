@@ -97,14 +97,25 @@ static uint16_t s_capacity_mah = 2400;
 static uint8_t s_low_pct = 15;
 static float s_remaining_mah = 2400.0f;
 static float s_filtered_v = 3.70f;
+static bool s_soc_seeded = false;
+static bool s_powering_down = false;
+
+static bool ina219_is_powering_down(void)
+{
+    taskENTER_CRITICAL(&s_batt_mux);
+    bool pd = s_powering_down;
+    taskEXIT_CRITICAL(&s_batt_mux);
+    return pd;
+}
 
 static esp_err_t ina219_write_reg(uint8_t reg, uint16_t val)
 {
-    if (s_ina_dev == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
     if (!smartbin_i2c_lock(INA219_I2C_LOCK_MS)) {
         return ESP_ERR_TIMEOUT;
+    }
+    if (s_ina_dev == NULL) {
+        smartbin_i2c_unlock();
+        return ESP_ERR_INVALID_STATE;
     }
     uint8_t tx[3] = {
         reg,
@@ -118,11 +129,15 @@ static esp_err_t ina219_write_reg(uint8_t reg, uint16_t val)
 
 static esp_err_t ina219_read_reg(uint8_t reg, uint16_t *out_val)
 {
-    if (s_ina_dev == NULL || out_val == NULL) {
-        return ESP_ERR_INVALID_STATE;
+    if (out_val == NULL) {
+        return ESP_ERR_INVALID_ARG;
     }
     if (!smartbin_i2c_lock(INA219_I2C_LOCK_MS)) {
         return ESP_ERR_TIMEOUT;
+    }
+    if (s_ina_dev == NULL) {
+        smartbin_i2c_unlock();
+        return ESP_ERR_INVALID_STATE;
     }
     uint8_t rx[2] = {0, 0};
     esp_err_t err = i2c_master_transmit_receive(s_ina_dev, &reg, 1, rx, sizeof(rx), INA219_I2C_TIMEOUT_MS);
@@ -170,7 +185,7 @@ static float ocv_to_soc_pct(float voltage_v)
     return 0.0f;
 }
 
-static esp_err_t ina219_read_sample(float *out_vbat_v, float *out_curr_ma, float *out_pwr_mw)
+static esp_err_t ina219_read_sample(float *out_vbat_v, float *out_curr_ma, float *out_pwr_mw, bool *out_overflow)
 {
     uint16_t raw_shunt = 0;
     uint16_t raw_bus = 0;
@@ -185,6 +200,27 @@ static esp_err_t ina219_read_sample(float *out_vbat_v, float *out_curr_ma, float
     if (err != ESP_OK) {
         return err;
     }
+
+    float shunt_mv = (float)((int16_t)raw_shunt) * 0.01f;
+    float bus_v = (float)(raw_bus >> 3) * 0.004f;
+    bool ovf = ((raw_bus & 0x0001U) != 0U);
+    if (out_overflow != NULL) {
+        *out_overflow = ovf;
+    }
+
+    /* True battery terminal voltage: INA219 measures V_bus on VIN- */
+    *out_vbat_v = bus_v + (shunt_mv / 1000.0f);
+
+    if (ovf) {
+        /* Math overflow (OVF=1): CURRENT/POWER registers are invalid; derive from shunt voltage */
+        uint32_t shunt_mohm = (CONFIG_SMARTBIN_INA219_SHUNT_MOHM > 0)
+                              ? (uint32_t)CONFIG_SMARTBIN_INA219_SHUNT_MOHM : 100U;
+        float fallback_curr_ma = (shunt_mv * 1000.0f) / (float)shunt_mohm;
+        *out_curr_ma = fallback_curr_ma;
+        *out_pwr_mw = fabsf(fallback_curr_ma) * (*out_vbat_v);
+        return ESP_OK;
+    }
+
     err = ina219_read_reg(INA219_REG_CURRENT, &raw_curr);
     if (err != ESP_OK) {
         return err;
@@ -194,11 +230,6 @@ static esp_err_t ina219_read_sample(float *out_vbat_v, float *out_curr_ma, float
         return err;
     }
 
-    float shunt_mv = (float)((int16_t)raw_shunt) * 0.01f;
-    float bus_v = (float)(raw_bus >> 3) * 0.004f;
-
-    /* True battery terminal voltage: INA219 measures V_bus on VIN- */
-    *out_vbat_v = bus_v + (shunt_mv / 1000.0f);
     *out_curr_ma = (float)((int16_t)raw_curr) * INA219_CURRENT_LSB_MA;
     *out_pwr_mw = (float)raw_pwr * INA219_POWER_LSB_MW;
     return ESP_OK;
@@ -206,16 +237,25 @@ static esp_err_t ina219_read_sample(float *out_vbat_v, float *out_curr_ma, float
 
 static void ina219_detach_device(void)
 {
-    if (s_ina_dev != NULL) {
-        if (smartbin_i2c_lock(INA219_I2C_LOCK_MS)) {
-            (void)i2c_master_bus_rm_device(s_ina_dev);
-            smartbin_i2c_unlock();
+    if (smartbin_i2c_lock(INA219_I2C_LOCK_MS)) {
+        if (s_ina_dev != NULL) {
+            esp_err_t rm_err = i2c_master_bus_rm_device(s_ina_dev);
+            if (rm_err == ESP_OK) {
+                s_ina_dev = NULL;
+                s_ina_addr = 0;
+            } else {
+                ESP_LOGW(TAG, "i2c_master_bus_rm_device(INA219) failed: %s", esp_err_to_name(rm_err));
+            }
+        } else {
+            s_ina_addr = 0;
         }
-        s_ina_dev = NULL;
+        smartbin_i2c_unlock();
+    } else {
+        ESP_LOGW(TAG, "ina219_detach_device: I2C lock timeout; retaining handle");
     }
-    s_ina_addr = 0;
 
     taskENTER_CRITICAL(&s_batt_mux);
+    s_soc_seeded = false;
     s_status.present = false;
     s_status.voltage_v = 0.0f;
     s_status.current_ma = 0.0f;
@@ -288,6 +328,10 @@ static esp_err_t ina219_configure_registers(uint16_t cal_val)
 
 static bool ina219_probe_and_init(bool allow_diag_scan)
 {
+    if (ina219_is_powering_down()) {
+        return false;
+    }
+
     i2c_master_bus_handle_t bus = smartbin_i2c_bus_get();
     if (bus == NULL) {
         return false;
@@ -297,6 +341,9 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
     uint16_t detected_addr = 0;
     esp_err_t probe_err = ESP_ERR_NOT_FOUND;
     for (int attempt = 0; attempt < 3; attempt++) {
+        if (ina219_is_powering_down()) {
+            return false;
+        }
         probe_err = smartbin_i2c_probe(CONFIG_SMARTBIN_INA219_I2C_ADDR, INA219_I2C_TIMEOUT_MS);
         if (probe_err == ESP_OK) {
             detected_addr = CONFIG_SMARTBIN_INA219_I2C_ADDR;
@@ -308,6 +355,9 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
     /* 2. Targeted fallback: scan only valid INA219 address range 0x40..0x4F */
     if (detected_addr == 0) {
         for (uint16_t addr = 0x40; addr <= 0x4F; addr++) {
+            if (ina219_is_powering_down()) {
+                return false;
+            }
             if (addr == CONFIG_SMARTBIN_INA219_I2C_ADDR) {
                 continue;
             }
@@ -336,12 +386,8 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
     esp_err_t setup_err = ESP_FAIL;
 
     for (size_t s = 0; s < 2; s++) {
-        if (s_ina_dev != NULL) {
-            if (smartbin_i2c_lock(INA219_I2C_LOCK_MS)) {
-                (void)i2c_master_bus_rm_device(s_ina_dev);
-                smartbin_i2c_unlock();
-            }
-            s_ina_dev = NULL;
+        if (ina219_is_powering_down()) {
+            return false;
         }
 
         i2c_device_config_t dev_cfg = {
@@ -353,18 +399,33 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
 
         esp_err_t add_err = ESP_ERR_TIMEOUT;
         if (smartbin_i2c_lock(INA219_I2C_LOCK_MS)) {
-            add_err = i2c_master_bus_add_device(bus, &dev_cfg, &s_ina_dev);
+            if (s_ina_dev != NULL) {
+                esp_err_t rm_err = i2c_master_bus_rm_device(s_ina_dev);
+                if (rm_err == ESP_OK) {
+                    s_ina_dev = NULL;
+                    s_ina_addr = 0;
+                } else {
+                    ESP_LOGW(TAG, "i2c_master_bus_rm_device(INA219) failed: %s", esp_err_to_name(rm_err));
+                    smartbin_i2c_unlock();
+                    setup_err = rm_err;
+                    continue;
+                }
+            }
+            i2c_master_dev_handle_t new_dev = NULL;
+            add_err = i2c_master_bus_add_device(bus, &dev_cfg, &new_dev);
+            if (add_err == ESP_OK) {
+                s_ina_dev = new_dev;
+                s_ina_addr = detected_addr;
+            }
             smartbin_i2c_unlock();
         }
         if (add_err != ESP_OK) {
             ESP_LOGE(TAG, "i2c_master_bus_add_device(INA219 0x%02X @ %" PRIu32 " Hz) failed: %s",
                      (unsigned)detected_addr, speeds[s], esp_err_to_name(add_err));
-            s_ina_dev = NULL;
             setup_err = add_err;
             continue;
         }
 
-        s_ina_addr = detected_addr;
         s_ina_freq_hz = speeds[s];
         setup_err = ina219_configure_registers(cal_val);
         if (setup_err == ESP_OK) {
@@ -392,7 +453,7 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
     int valid = 0;
     for (int i = 0; i < 4; i++) {
         float v = 0.0f, c = 0.0f, p = 0.0f;
-        if (ina219_read_sample(&v, &c, &p) == ESP_OK) {
+        if (ina219_read_sample(&v, &c, &p, NULL) == ESP_OK) {
             v_sum += v;
             c_sum += c;
             p_sum += p;
@@ -401,28 +462,25 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
         vTaskDelay(pdMS_TO_TICKS(5));
     }
 
-    uint16_t capacity_mah;
-    uint8_t low_pct;
-    taskENTER_CRITICAL(&s_batt_mux);
-    capacity_mah = s_capacity_mah;
-    low_pct = s_low_pct;
-    taskEXIT_CRITICAL(&s_batt_mux);
-
     if (valid > 0) {
-        s_filtered_v = v_sum / (float)valid;
+        float init_v = v_sum / (float)valid;
         float init_curr = c_sum / (float)valid;
         float init_pwr = p_sum / (float)valid;
-        float init_soc = ocv_to_soc_pct(s_filtered_v);
-        float rem_mah = (init_soc / 100.0f) * (float)capacity_mah;
-
+        float init_soc = ocv_to_soc_pct(init_v);
         uint8_t soc_pct = (uint8_t)lroundf(init_soc);
         bool charging = (init_curr < BATT_CHARGING_THRESH_MA);
-        bool low_batt = (!charging) && ((soc_pct <= low_pct) || (s_filtered_v <= BATT_LOW_V_THRESH));
 
+        uint16_t capacity_mah;
+        bool low_batt;
         taskENTER_CRITICAL(&s_batt_mux);
-        s_remaining_mah = rem_mah;
+        capacity_mah = s_capacity_mah;
+        uint8_t low_pct = s_low_pct;
+        s_filtered_v = init_v;
+        s_remaining_mah = (init_soc / 100.0f) * (float)capacity_mah;
+        s_soc_seeded = true;
+        low_batt = (!charging) && ((soc_pct <= low_pct) || (init_v <= BATT_LOW_V_THRESH));
         s_status.present = true;
-        s_status.voltage_v = s_filtered_v;
+        s_status.voltage_v = init_v;
         s_status.current_ma = init_curr;
         s_status.power_mw = init_pwr;
         s_status.soc_pct = soc_pct;
@@ -430,12 +488,15 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
         s_status.low_battery = low_batt;
         taskEXIT_CRITICAL(&s_batt_mux);
 
-        oled_hud_set_battery_state(true, soc_pct, s_filtered_v, charging, low_batt);
+        oled_hud_set_battery_state(true, soc_pct, init_v, charging, low_batt);
 
         ESP_LOGI(TAG, "INA219 @ 0x%02X (%" PRIu32 " Hz, R=%d mOhm, cal=%" PRIu16 ") | Init: %.2fV, %.1fmA, SoC=%u%% (%u mAh)",
                  (unsigned)detected_addr, s_ina_freq_hz, CONFIG_SMARTBIN_INA219_SHUNT_MOHM,
-                 cal_val, s_filtered_v, init_curr, (unsigned)soc_pct, (unsigned)capacity_mah);
+                 cal_val, init_v, init_curr, (unsigned)soc_pct, (unsigned)capacity_mah);
     } else {
+        taskENTER_CRITICAL(&s_batt_mux);
+        s_soc_seeded = false;
+        taskEXIT_CRITICAL(&s_batt_mux);
         ESP_LOGI(TAG, "INA219 @ 0x%02X configured (%" PRIu32 " Hz, cal=%" PRIu16 "); awaiting first sample",
                  (unsigned)detected_addr, s_ina_freq_hz, cal_val);
     }
@@ -455,10 +516,19 @@ static void battery_monitor_task(void *arg)
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(INA219_POLL_INTERVAL_MS));
+        if (ina219_is_powering_down()) {
+            continue;
+        }
         int64_t now_us = esp_timer_get_time();
 
         /* Periodic background re-probe if INA219 was absent at boot or detached after faults */
-        if (s_ina_dev == NULL) {
+        if (!smartbin_i2c_lock(INA219_I2C_LOCK_MS)) {
+            continue;
+        }
+        bool has_dev = (s_ina_dev != NULL);
+        smartbin_i2c_unlock();
+
+        if (!has_dev) {
             if ((now_us - last_reprobe_us) >= ((int64_t)INA219_REPROBE_INTERVAL_MS * 1000LL)) {
                 last_reprobe_us = now_us;
                 if (ina219_probe_and_init(false)) {
@@ -474,8 +544,13 @@ static void battery_monitor_task(void *arg)
         float vbat_v = 0.0f;
         float curr_ma = 0.0f;
         float pwr_mw = 0.0f;
-        esp_err_t err = ina219_read_sample(&vbat_v, &curr_ma, &pwr_mw);
+        bool overflow = false;
+        esp_err_t err = ina219_read_sample(&vbat_v, &curr_ma, &pwr_mw, &overflow);
         now_us = esp_timer_get_time();
+
+        if (ina219_is_powering_down()) {
+            continue;
+        }
 
         if (err != ESP_OK) {
             consec_errors++;
@@ -504,40 +579,57 @@ static void battery_monitor_task(void *arg)
             dt_h = (float)INA219_POLL_INTERVAL_MS / 3600000.0f;
         }
 
-        /* EMA smooth voltage to ignore transient SG90 servo / Wi-Fi TX sags */
-        s_filtered_v = (BATT_EMA_ALPHA * vbat_v) + ((1.0f - BATT_EMA_ALPHA) * s_filtered_v);
+        /* Skip coulomb step on INA219 math overflow (OVF=1) to protect SoC */
+        float delta_mah = overflow ? 0.0f : (curr_ma * dt_h);
+        if (overflow) {
+            ESP_LOGW(TAG, "INA219 math overflow (OVF=1); using shunt-derived %.1f mA and skipping coulomb step",
+                     curr_ma);
+        }
 
-        uint16_t cap_mah;
-        uint8_t low_pct;
-        float rem_mah;
+        uint8_t soc_pct;
+        bool charging = (curr_ma < BATT_CHARGING_THRESH_MA);
+        bool low_batt;
+        float filtered_v_snap;
+
         taskENTER_CRITICAL(&s_batt_mux);
-        cap_mah = s_capacity_mah;
-        low_pct = s_low_pct;
-        rem_mah = s_remaining_mah;
-        taskEXIT_CRITICAL(&s_batt_mux);
+        uint16_t cap_mah = s_capacity_mah;
+        uint8_t low_pct = s_low_pct;
+        float rem_mah = s_remaining_mah;
 
-        /* Coulomb counting integration: +curr_ma discharges, -curr_ma charges */
-        rem_mah -= curr_ma * dt_h;
-        if (rem_mah > (float)cap_mah) {
-            rem_mah = (float)cap_mah;
-        } else if (rem_mah < 0.0f) {
-            rem_mah = 0.0f;
-        }
-
-        /* Re-anchor at full charge to eliminate long-term coulomb drift */
-        if (s_filtered_v >= BATT_FULL_V_THRESH && curr_ma <= BATT_FULL_I_MAX_MA) {
-            full_hold_count++;
-            if (full_hold_count >= BATT_FULL_HOLD_SAMPLES) {
-                rem_mah = (float)cap_mah;
-                full_hold_count = BATT_FULL_HOLD_SAMPLES;
-            }
-        } else {
+        if (!s_soc_seeded) {
+            /* Seed voltage filter and SoC from OCV on first valid sample after failed init reads */
+            s_filtered_v = vbat_v;
+            float init_soc = ocv_to_soc_pct(s_filtered_v);
+            rem_mah = (init_soc / 100.0f) * (float)cap_mah;
+            s_soc_seeded = true;
             full_hold_count = 0;
-        }
+        } else {
+            /* EMA smooth voltage to ignore transient SG90 servo / Wi-Fi TX sags */
+            s_filtered_v = (BATT_EMA_ALPHA * vbat_v) + ((1.0f - BATT_EMA_ALPHA) * s_filtered_v);
 
-        /* Deep discharge floor guard under light load */
-        if (s_filtered_v <= BATT_EMPTY_V_THRESH && curr_ma <= BATT_EMPTY_I_MAX_MA) {
-            rem_mah = 0.0f;
+            /* Coulomb counting integration: +curr_ma discharges, -curr_ma charges */
+            rem_mah -= delta_mah;
+            if (rem_mah > (float)cap_mah) {
+                rem_mah = (float)cap_mah;
+            } else if (rem_mah < 0.0f) {
+                rem_mah = 0.0f;
+            }
+
+            /* Re-anchor at full charge only when current has tapered (|I| <= 50 mA) */
+            if (s_filtered_v >= BATT_FULL_V_THRESH && fabsf(curr_ma) <= BATT_FULL_I_MAX_MA) {
+                full_hold_count++;
+                if (full_hold_count >= BATT_FULL_HOLD_SAMPLES) {
+                    rem_mah = (float)cap_mah;
+                    full_hold_count = BATT_FULL_HOLD_SAMPLES;
+                }
+            } else {
+                full_hold_count = 0;
+            }
+
+            /* Deep discharge floor guard under light discharge load only (0 <= I <= 150 mA) */
+            if (s_filtered_v <= BATT_EMPTY_V_THRESH && curr_ma >= 0.0f && curr_ma <= BATT_EMPTY_I_MAX_MA) {
+                rem_mah = 0.0f;
+            }
         }
 
         float soc_f = (cap_mah > 0U) ? ((rem_mah / (float)cap_mah) * 100.0f) : 0.0f;
@@ -546,14 +638,13 @@ static void battery_monitor_task(void *arg)
         } else if (soc_f < 0.0f) {
             soc_f = 0.0f;
         }
-        uint8_t soc_pct = (uint8_t)lroundf(soc_f);
-        bool charging = (curr_ma < BATT_CHARGING_THRESH_MA);
-        bool low_batt = (!charging) && ((soc_pct <= low_pct) || (s_filtered_v <= BATT_LOW_V_THRESH));
+        soc_pct = (uint8_t)lroundf(soc_f);
+        filtered_v_snap = s_filtered_v;
+        low_batt = (!charging) && ((soc_pct <= low_pct) || (filtered_v_snap <= BATT_LOW_V_THRESH));
 
-        taskENTER_CRITICAL(&s_batt_mux);
         s_remaining_mah = rem_mah;
         s_status.present = true;
-        s_status.voltage_v = s_filtered_v;
+        s_status.voltage_v = filtered_v_snap;
         s_status.current_ma = curr_ma;
         s_status.power_mw = pwr_mw;
         s_status.soc_pct = soc_pct;
@@ -561,19 +652,19 @@ static void battery_monitor_task(void *arg)
         s_status.low_battery = low_batt;
         taskEXIT_CRITICAL(&s_batt_mux);
 
-        oled_hud_set_battery_state(true, soc_pct, s_filtered_v, charging, low_batt);
+        oled_hud_set_battery_state(true, soc_pct, filtered_v_snap, charging, low_batt);
 
         /* Trigger low-battery OLED warning modal on transition or after cooldown */
         if (low_batt && (!was_low || (now_us - last_warn_us) >= BATT_WARN_COOLDOWN_US)) {
             char l1[48];
             char l2[32];
-            int mv = (s_filtered_v > 0.0f) ? (int)lroundf(s_filtered_v * 1000.0f) : 0;
+            int mv = (filtered_v_snap > 0.0f) ? (int)lroundf(filtered_v_snap * 1000.0f) : 0;
             unsigned v_whole = (unsigned)(mv / 1000) % 100U;
             unsigned v_frac = (unsigned)((mv % 1000) / 10);
             snprintf(l1, sizeof(l1), "Batt: %u%% (%u.%02uV)", (unsigned)soc_pct, v_whole, v_frac);
             snprintf(l2, sizeof(l2), "Please recharge 1S");
             oled_hud_show_warning(OLED_WARN_LOW_BATTERY, l1, l2, 4000);
-            ESP_LOGW(TAG, "LOW BATTERY: %u%% (%.2fV, %.1fmA)", (unsigned)soc_pct, s_filtered_v, curr_ma);
+            ESP_LOGW(TAG, "LOW BATTERY: %u%% (%.2fV, %.1fmA)", (unsigned)soc_pct, filtered_v_snap, curr_ma);
             last_warn_us = now_us;
         }
         was_low = low_batt;
@@ -582,7 +673,7 @@ static void battery_monitor_task(void *arg)
 
 esp_err_t battery_ina219_start(uint16_t capacity_mah, uint8_t low_pct)
 {
-    if (capacity_mah < 100U) {
+    if (capacity_mah < 100U || capacity_mah > 20000U) {
         capacity_mah = 2400U;
     }
     if (low_pct < 5U || low_pct > 50U) {
@@ -592,6 +683,9 @@ esp_err_t battery_ina219_start(uint16_t capacity_mah, uint8_t low_pct)
     taskENTER_CRITICAL(&s_batt_mux);
     s_capacity_mah = capacity_mah;
     s_low_pct = low_pct;
+    s_remaining_mah = (float)capacity_mah;
+    s_soc_seeded = false;
+    s_powering_down = false;
     taskEXIT_CRITICAL(&s_batt_mux);
 
     i2c_master_bus_handle_t bus = smartbin_i2c_bus_get();
@@ -602,7 +696,7 @@ esp_err_t battery_ina219_start(uint16_t capacity_mah, uint8_t low_pct)
 
     (void)ina219_probe_and_init(true);
 
-    BaseType_t ok = xTaskCreatePinnedToCore(battery_monitor_task, "batt_ina219", 3072, NULL, 2, NULL, 0);
+    BaseType_t ok = xTaskCreatePinnedToCore(battery_monitor_task, "batt_ina219", 4096, NULL, 2, NULL, 0);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "Failed to create battery_monitor_task");
         return ESP_ERR_NO_MEM;
@@ -642,10 +736,24 @@ void battery_ina219_update_config(uint16_t capacity_mah, uint8_t low_pct)
 
 void battery_ina219_power_down(void)
 {
+    taskENTER_CRITICAL(&s_batt_mux);
+    s_powering_down = true;
+    taskEXIT_CRITICAL(&s_batt_mux);
+
+    if (!smartbin_i2c_lock(INA219_I2C_LOCK_MS)) {
+        ESP_LOGW(TAG, "battery_ina219_power_down: I2C lock timeout");
+        return;
+    }
+    esp_err_t err = ESP_ERR_INVALID_STATE;
     if (s_ina_dev != NULL) {
-        esp_err_t err = ina219_write_reg(INA219_REG_CONFIG, INA219_CFG_POWERDOWN);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "INA219 entered power-down mode (<15 uA)");
-        }
+        /* smartbin_i2c_lock is recursive, so ina219_write_reg safely re-locks */
+        err = ina219_write_reg(INA219_REG_CONFIG, INA219_CFG_POWERDOWN);
+    }
+    smartbin_i2c_unlock();
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "INA219 entered power-down mode (<15 uA)");
+    } else if (err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "INA219 power-down write failed: %s", esp_err_to_name(err));
     }
 }
