@@ -14,6 +14,7 @@ static const char *TAG = "power_mgr";
 esp_err_t power_mgr_init(void)
 {
 #if CONFIG_SMARTBIN_POWER_5V_EN_GPIO >= 0
+    gpio_hold_dis((gpio_num_t)CONFIG_SMARTBIN_POWER_5V_EN_GPIO);
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << CONFIG_SMARTBIN_POWER_5V_EN_GPIO),
         .mode = GPIO_MODE_OUTPUT,
@@ -74,6 +75,10 @@ void power_mgr_enter_deep_sleep(uint32_t periodic_interval_s)
 
     /* Gate off the 5V rail (SG90 + HC-SR04) during Deep Sleep to save battery */
     power_mgr_set_5v_rail(false);
+#if CONFIG_SMARTBIN_POWER_5V_EN_GPIO >= 0
+    gpio_hold_en((gpio_num_t)CONFIG_SMARTBIN_POWER_5V_EN_GPIO);
+    gpio_deep_sleep_hold_en();
+#endif
 
     /* Configure RTC_GPIO2 (GPIO 2) for ext0 wakeup on HIGH level from HC-SR501 */
     gpio_num_t pir_pin = (gpio_num_t)CONFIG_SMARTBIN_PIR_GPIO;

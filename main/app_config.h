@@ -90,7 +90,22 @@ esp_err_t app_config_save(const smartbin_config_t *cfg);
 uint32_t app_config_increment_cycles(smartbin_config_t *cfg);
 
 /**
- * @brief Get global mutable configuration pointer (thread-safe accessor)
+ * @brief Acquire recursive mutex protecting the global configuration struct
+ */
+void app_config_lock(void);
+
+/**
+ * @brief Release recursive mutex protecting the global configuration struct
+ */
+void app_config_unlock(void);
+
+/**
+ * @brief Copy a thread-safe snapshot of the global configuration struct
+ */
+void app_config_get_snapshot(smartbin_config_t *out_cfg);
+
+/**
+ * @brief Get global mutable configuration pointer (hold app_config_lock() when mutating)
  */
 smartbin_config_t *app_config_get(void);
 

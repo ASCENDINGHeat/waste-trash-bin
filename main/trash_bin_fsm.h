@@ -1,9 +1,11 @@
 #ifndef TRASH_BIN_FSM_H
 #define TRASH_BIN_FSM_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
 #include "esp_sleep.h"
+#include "app_config.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +28,19 @@ void trash_bin_fsm_trigger_measure_now(void);
  * @brief Trigger a remote lid open cycle (e.g. from MQTT cmd)
  */
 void trash_bin_fsm_trigger_remote_open(uint8_t hold_s);
+
+/**
+ * @brief Trigger a remote lid close through the FSM (updates OLED HUD & runs post-close measurement)
+ */
+void trash_bin_fsm_trigger_remote_close(void);
+
+/**
+ * @brief Copy the latest telemetry snapshot produced by the FSM (thread-safe)
+ *
+ * @param[out] out_telem Destination telemetry struct
+ * @return true if at least one measurement has been recorded, false otherwise
+ */
+bool trash_bin_fsm_get_latest_telemetry(smartbin_telemetry_t *out_telem);
 
 /**
  * @brief Notify FSM that periodic interval or calibration was updated at runtime

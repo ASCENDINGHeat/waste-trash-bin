@@ -1,6 +1,10 @@
 #include "app_config.h"
+#include <math.h>
 #include <string.h>
 #include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_log.h"
@@ -9,6 +13,46 @@ static const char *TAG = "app_config";
 static const char *NVS_NAMESPACE = "smartbin";
 
 static smartbin_config_t s_config;
+static SemaphoreHandle_t s_cfg_mutex = NULL;
+static StaticSemaphore_t s_cfg_mutex_buf;
+static portMUX_TYPE s_cfg_init_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static SemaphoreHandle_t get_cfg_mutex(void)
+{
+    if (s_cfg_mutex == NULL) {
+        taskENTER_CRITICAL(&s_cfg_init_mux);
+        if (s_cfg_mutex == NULL) {
+            s_cfg_mutex = xSemaphoreCreateRecursiveMutexStatic(&s_cfg_mutex_buf);
+        }
+        taskEXIT_CRITICAL(&s_cfg_init_mux);
+    }
+    return s_cfg_mutex;
+}
+
+void app_config_lock(void)
+{
+    SemaphoreHandle_t mux = get_cfg_mutex();
+    if (mux != NULL) {
+        xSemaphoreTakeRecursive(mux, portMAX_DELAY);
+    }
+}
+
+void app_config_unlock(void)
+{
+    if (s_cfg_mutex != NULL) {
+        xSemaphoreGiveRecursive(s_cfg_mutex);
+    }
+}
+
+void app_config_get_snapshot(smartbin_config_t *out_cfg)
+{
+    if (out_cfg == NULL) {
+        return;
+    }
+    app_config_lock();
+    *out_cfg = s_config;
+    app_config_unlock();
+}
 
 smartbin_config_t *app_config_get(void)
 {
@@ -20,6 +64,8 @@ esp_err_t app_config_load(smartbin_config_t *cfg)
     if (cfg == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+
+    app_config_lock();
 
     /* Populate defaults from Kconfig */
     memset(cfg, 0, sizeof(*cfg));
@@ -47,9 +93,11 @@ esp_err_t app_config_load(smartbin_config_t *cfg)
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGI(TAG, "No saved NVS config found; using Kconfig defaults");
+        app_config_unlock();
         return ESP_OK;
     } else if (err != ESP_OK) {
         ESP_LOGW(TAG, "Failed to open NVS (%s); using defaults", esp_err_to_name(err));
+        app_config_unlock();
         return err;
     }
 
@@ -103,6 +151,7 @@ esp_err_t app_config_load(smartbin_config_t *cfg)
     ESP_LOGI(TAG, "Loaded NVS config: SSID='%s', MQTT='%s', Full=%.1fcm, Empty=%.1fcm, Cycles=%" PRIu32 ", Batt=%umAh/%u%%",
              cfg->wifi_ssid, cfg->mqtt_uri, cfg->full_dist_cm, cfg->empty_dist_cm,
              cfg->open_cycles, (unsigned)cfg->batt_capacity_mah, (unsigned)cfg->batt_low_pct);
+    app_config_unlock();
     return ESP_OK;
 }
 
@@ -112,28 +161,43 @@ esp_err_t app_config_save(const smartbin_config_t *cfg)
         return ESP_ERR_INVALID_ARG;
     }
 
+    app_config_lock();
+
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "nvs_open failed: %s", esp_err_to_name(err));
+        app_config_unlock();
         return err;
     }
 
-    nvs_set_str(handle, "wifi_ssid", cfg->wifi_ssid);
-    nvs_set_str(handle, "wifi_pass", cfg->wifi_pass);
-    nvs_set_str(handle, "mqtt_uri", cfg->mqtt_uri);
-    nvs_set_i32(handle, "full_mm", (int32_t)(cfg->full_dist_cm * 10.0f));
-    nvs_set_i32(handle, "empty_mm", (int32_t)(cfg->empty_dist_cm * 10.0f));
-    nvs_set_u32(handle, "periodic_s", cfg->periodic_interval_s);
-    nvs_set_u32(handle, "oled_sleep_s", cfg->oled_sleep_timeout_s);
-    nvs_set_u32(handle, "open_cycles", cfg->open_cycles);
-    nvs_set_u16(handle, "batt_cap", cfg->batt_capacity_mah);
-    nvs_set_u8(handle, "deep_sleep", cfg->deep_sleep_enabled ? 1 : 0);
-    nvs_set_u8(handle, "oled_ui_mode", cfg->oled_ui_mode);
-    nvs_set_u8(handle, "batt_low", cfg->batt_low_pct);
+    int32_t full_mm  = (int32_t)lroundf(cfg->full_dist_cm * 10.0f);
+    int32_t empty_mm = (int32_t)lroundf(cfg->empty_dist_cm * 10.0f);
+
+    if ((err = nvs_set_str(handle, "wifi_ssid", cfg->wifi_ssid)) != ESP_OK ||
+        (err = nvs_set_str(handle, "wifi_pass", cfg->wifi_pass)) != ESP_OK ||
+        (err = nvs_set_str(handle, "mqtt_uri", cfg->mqtt_uri)) != ESP_OK ||
+        (err = nvs_set_i32(handle, "full_mm", full_mm)) != ESP_OK ||
+        (err = nvs_set_i32(handle, "empty_mm", empty_mm)) != ESP_OK ||
+        (err = nvs_set_u32(handle, "periodic_s", cfg->periodic_interval_s)) != ESP_OK ||
+        (err = nvs_set_u32(handle, "oled_sleep_s", cfg->oled_sleep_timeout_s)) != ESP_OK ||
+        (err = nvs_set_u32(handle, "open_cycles", cfg->open_cycles)) != ESP_OK ||
+        (err = nvs_set_u16(handle, "batt_cap", cfg->batt_capacity_mah)) != ESP_OK ||
+        (err = nvs_set_u8(handle, "deep_sleep", cfg->deep_sleep_enabled ? 1 : 0)) != ESP_OK ||
+        (err = nvs_set_u8(handle, "oled_ui_mode", cfg->oled_ui_mode)) != ESP_OK ||
+        (err = nvs_set_u8(handle, "batt_low", cfg->batt_low_pct)) != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_set failed: %s", esp_err_to_name(err));
+        nvs_close(handle);
+        app_config_unlock();
+        return err;
+    }
 
     err = nvs_commit(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_commit failed: %s", esp_err_to_name(err));
+    }
     nvs_close(handle);
+    app_config_unlock();
     return err;
 }
 
@@ -142,13 +206,23 @@ uint32_t app_config_increment_cycles(smartbin_config_t *cfg)
     if (cfg == NULL) {
         return 0;
     }
+
+    app_config_lock();
     cfg->open_cycles++;
+    uint32_t cycles = cfg->open_cycles;
 
     nvs_handle_t handle;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
-        nvs_set_u32(handle, "open_cycles", cfg->open_cycles);
-        nvs_commit(handle);
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_u32(handle, "open_cycles", cycles);
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to persist open_cycles: %s", esp_err_to_name(err));
+        }
         nvs_close(handle);
     }
-    return cfg->open_cycles;
+    app_config_unlock();
+    return cycles;
 }
