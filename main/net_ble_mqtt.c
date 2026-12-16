@@ -4,9 +4,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -36,6 +38,7 @@ static const char *TAG = "net_ble_mqtt";
 #define WIFI_MAX_RETRY              5
 #define WIFI_BG_RETRY_INTERVAL_US   (60ULL * 1000000ULL) /* 60s background retry while in BLE failover */
 #define PSRAM_RINGBUF_CAPACITY      256
+#define WBIN_MAX_TOTAL_BYTES        (sizeof(wbin_header_t) + (size_t)WBIN_MAX_FRAMES * WBIN_FRAME_BYTES)
 
 /* Custom BLE GATT UUIDs:
  * Service:  0xFF00
@@ -77,6 +80,7 @@ static uint16_t s_telem_val_handle = 0;
 static uint8_t s_ble_addr_type = BLE_OWN_ADDR_PUBLIC;
 
 /* Live telemetry JSON string for BLE GATT read/notify */
+static portMUX_TYPE s_telem_mux = portMUX_INITIALIZER_UNLOCKED;
 static char s_latest_telem_json[512] = "{\"status\":\"booting\"}";
 static SemaphoreHandle_t s_ringbuf_mux = NULL;
 static smartbin_telemetry_t *s_psram_ringbuf = NULL;
@@ -84,11 +88,44 @@ static size_t s_ring_head = 0;
 static size_t s_ring_tail = 0;
 static size_t s_ring_count = 0;
 
-/* BLE 0xFF07 Chunked Animation Upload Staging State */
+/* BLE 0xFF07 Chunked Animation Upload Staging State & Worker Queue */
+typedef struct {
+    uint8_t *buf;
+    size_t total_len;
+} ble_anim_commit_job_t;
+
 static uint8_t *s_ble_upload_buf = NULL;
 static size_t s_ble_upload_received = 0;
 static size_t s_ble_upload_total = 0;
 static int64_t s_ble_upload_last_chunk_us = 0;
+static QueueHandle_t s_ble_commit_queue = NULL;
+static atomic_bool s_ble_commit_in_progress = false;
+static atomic_bool s_fetch_anim_in_flight = false;
+
+static bool wbin_validate_header(const wbin_header_t *hdr, size_t *out_total_len)
+{
+    if (hdr == NULL) {
+        return false;
+    }
+    if (memcmp(hdr->magic, WBIN_MAGIC, 4) != 0) {
+        return false;
+    }
+    if (hdr->num_frames < WBIN_MIN_FRAMES || hdr->num_frames > WBIN_MAX_FRAMES) {
+        return false;
+    }
+    if (hdr->target_fps < WBIN_MIN_FPS || hdr->target_fps > WBIN_MAX_FPS) {
+        return false;
+    }
+    uint32_t expected_payload = (uint32_t)hdr->num_frames * WBIN_FRAME_BYTES;
+    if (hdr->payload_bytes != expected_payload) {
+        return false;
+    }
+    size_t total_len = sizeof(wbin_header_t) + (size_t)hdr->payload_bytes;
+    if (out_total_len != NULL) {
+        *out_total_len = total_len;
+    }
+    return true;
+}
 
 static void ble_start_advertising(void);
 static void ble_stop_advertising(void);
@@ -130,11 +167,18 @@ static const char *lid_state_to_str(smartbin_lid_state_t st)
     }
 }
 
-static void format_telemetry_json(const smartbin_telemetry_t *t, char *out_buf, size_t out_len)
+static bool format_telemetry_json(const smartbin_telemetry_t *t, char *out_buf, size_t out_len)
 {
+    if (out_buf == NULL || out_len == 0) {
+        return false;
+    }
+    out_buf[0] = '\0';
+    if (t == NULL) {
+        return false;
+    }
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
-        return;
+        return false;
     }
     cJSON_AddStringToObject(root, "device_id", s_device_id);
     cJSON_AddStringToObject(root, "trigger", trigger_to_str(t->trigger));
@@ -153,12 +197,19 @@ static void format_telemetry_json(const smartbin_telemetry_t *t, char *out_buf, 
     cJSON_AddBoolToObject(root, "battery_low", t->battery_low);
 
     char *printed = cJSON_PrintUnformatted(root);
-    if (printed != NULL) {
-        strncpy(out_buf, printed, out_len - 1);
-        out_buf[out_len - 1] = '\0';
-        cJSON_free(printed);
-    }
     cJSON_Delete(root);
+    if (printed == NULL) {
+        return false;
+    }
+    size_t printed_len = strlen(printed);
+    if (printed_len >= out_len) {
+        cJSON_free(printed);
+        out_buf[0] = '\0';
+        return false;
+    }
+    memcpy(out_buf, printed, printed_len + 1);
+    cJSON_free(printed);
+    return true;
 }
 
 /* ---------------- PSRAM Offline Ring Buffer ---------------- */
@@ -205,7 +256,10 @@ static void mqtt_flush_psram_ringbuf(void)
     char json_buf[512];
     int flushed = 0;
     while (ringbuf_pop(&item)) {
-        format_telemetry_json(&item, json_buf, sizeof(json_buf));
+        if (!format_telemetry_json(&item, json_buf, sizeof(json_buf))) {
+            ESP_LOGW(TAG, "Failed to format buffered telemetry JSON; skipping publish");
+            continue;
+        }
         esp_mqtt_client_publish(s_mqtt_client, s_topic_telemetry, json_buf, 0, 1, 0);
         flushed++;
     }
@@ -223,7 +277,12 @@ typedef struct {
 static void anim_fetch_http_task(void *pvParameters)
 {
     anim_fetch_param_t *param = (anim_fetch_param_t *)pvParameters;
+    esp_http_client_handle_t client = NULL;
+    uint8_t *staging_buf = NULL;
+    bool http_opened = false;
+
     if (param == NULL) {
+        atomic_store(&s_fetch_anim_in_flight, false);
         vTaskDelete(NULL);
         return;
     }
@@ -236,49 +295,38 @@ static void anim_fetch_http_task(void *pvParameters)
         .timeout_ms = 15000,
     };
 
-    esp_http_client_handle_t client = esp_http_client_init(&config);
+    client = esp_http_client_init(&config);
     if (client == NULL) {
         ESP_LOGE(TAG, "Failed to initialize HTTP client for fetch_anim");
-        oled_hud_set_upload_progress(false, 0, NULL);
-        free(param);
-        vTaskDelete(NULL);
-        return;
+        goto cleanup;
     }
 
     esp_err_t err = esp_http_client_open(client, 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to open HTTP connection: %s", esp_err_to_name(err));
-        esp_http_client_cleanup(client);
-        oled_hud_set_upload_progress(false, 0, NULL);
-        free(param);
-        vTaskDelete(NULL);
-        return;
+        goto cleanup;
     }
+    http_opened = true;
 
     int content_len = esp_http_client_fetch_headers(client);
-    if (content_len < (int)sizeof(wbin_header_t) || content_len > 1048576) {
+    int status_code = esp_http_client_get_status_code(client);
+    if (status_code != 200) {
+        ESP_LOGE(TAG, "MQTT fetch_anim unexpected HTTP status: %d", status_code);
+        goto cleanup;
+    }
+    if (content_len < (int)sizeof(wbin_header_t) || content_len > (int)WBIN_MAX_TOTAL_BYTES) {
         ESP_LOGE(TAG, "Invalid content length for fetch_anim: %d bytes", content_len);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        oled_hud_set_upload_progress(false, 0, NULL);
-        free(param);
-        vTaskDelete(NULL);
-        return;
+        goto cleanup;
     }
 
     size_t total_len = (size_t)content_len;
-    uint8_t *staging_buf = (uint8_t *)heap_caps_malloc(total_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    staging_buf = (uint8_t *)heap_caps_malloc(total_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (staging_buf == NULL) {
         staging_buf = (uint8_t *)heap_caps_malloc(total_len, MALLOC_CAP_8BIT);
     }
     if (staging_buf == NULL) {
         ESP_LOGE(TAG, "Failed to allocate %zu bytes in PSRAM for fetch_anim", total_len);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        oled_hud_set_upload_progress(false, 0, NULL);
-        free(param);
-        vTaskDelete(NULL);
-        return;
+        goto cleanup;
     }
 
     size_t received = 0;
@@ -295,33 +343,89 @@ static void anim_fetch_http_task(void *pvParameters)
 
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
+    client = NULL;
+    http_opened = false;
 
     if (received == total_len) {
         wbin_header_t hdr;
+        size_t expected_total = 0;
         memcpy(&hdr, staging_buf, sizeof(hdr));
-        if (memcmp(hdr.magic, WBIN_MAGIC, 4) == 0 &&
-            hdr.num_frames >= WBIN_MIN_FRAMES && hdr.num_frames <= WBIN_MAX_FRAMES) {
+        if (wbin_validate_header(&hdr, &expected_total) && total_len == expected_total) {
             uint32_t computed_crc = esp_rom_crc32_le(0, staging_buf + sizeof(wbin_header_t), hdr.payload_bytes);
             if (computed_crc == hdr.crc32) {
                 ESP_LOGI(TAG, "MQTT fetch_anim verified successfully (CRC 0x%08" PRIx32 "), committing", computed_crc);
-                oled_anim_commit_and_reload(staging_buf, total_len);
+                esp_err_t commit_err = oled_anim_commit_and_reload(staging_buf, total_len);
+                if (commit_err != ESP_OK) {
+                    ESP_LOGE(TAG, "MQTT fetch_anim commit/reload failed: %s", esp_err_to_name(commit_err));
+                }
             } else {
                 ESP_LOGE(TAG, "MQTT fetch_anim CRC mismatch: computed 0x%08" PRIx32 " != header 0x%08" PRIx32,
                          computed_crc, hdr.crc32);
             }
         } else {
-            ESP_LOGE(TAG, "MQTT fetch_anim invalid header magic or frame count");
+            ESP_LOGE(TAG, "MQTT fetch_anim invalid header (frames=%" PRIu16 ", fps=%u, payload=%" PRIu32 ", total=%zu)",
+                     hdr.num_frames, (unsigned)hdr.target_fps, hdr.payload_bytes, total_len);
         }
     }
 
+cleanup:
+    if (client != NULL) {
+        if (http_opened) {
+            esp_http_client_close(client);
+        }
+        esp_http_client_cleanup(client);
+    }
     oled_hud_set_upload_progress(false, 0, NULL);
-    heap_caps_free(staging_buf);
+    if (staging_buf != NULL) {
+        heap_caps_free(staging_buf);
+    }
     free(param);
+    atomic_store(&s_fetch_anim_in_flight, false);
     vTaskDelete(NULL);
+}
+
+static void ble_anim_commit_task(void *arg)
+{
+    (void)arg;
+    ble_anim_commit_job_t job;
+    while (1) {
+        if (xQueueReceive(s_ble_commit_queue, &job, portMAX_DELAY) == pdTRUE) {
+            if (job.buf != NULL) {
+                wbin_header_t hdr;
+                size_t expected_total = 0;
+                if (job.total_len >= sizeof(wbin_header_t)) {
+                    memcpy(&hdr, job.buf, sizeof(hdr));
+                    if (wbin_validate_header(&hdr, &expected_total) && job.total_len == expected_total) {
+                        uint32_t computed_crc = esp_rom_crc32_le(0, job.buf + sizeof(wbin_header_t), hdr.payload_bytes);
+                        if (computed_crc == hdr.crc32) {
+                            ESP_LOGI(TAG, "BLE 0xFF07 stream complete (%zu bytes), CRC valid (0x%08" PRIx32 "), committing",
+                                     job.total_len, computed_crc);
+                            esp_err_t err = oled_anim_commit_and_reload(job.buf, job.total_len);
+                            if (err != ESP_OK) {
+                                ESP_LOGE(TAG, "BLE 0xFF07 commit/reload failed: %s", esp_err_to_name(err));
+                            }
+                        } else {
+                            ESP_LOGE(TAG, "BLE 0xFF07 CRC mismatch: computed 0x%08" PRIx32 " != declared 0x%08" PRIx32,
+                                     computed_crc, hdr.crc32);
+                        }
+                    } else {
+                        ESP_LOGE(TAG, "BLE 0xFF07 invalid header on commit (frames=%" PRIu16 ", fps=%u, payload=%" PRIu32 ", total=%zu)",
+                                 hdr.num_frames, (unsigned)hdr.target_fps, hdr.payload_bytes, job.total_len);
+                    }
+                }
+                oled_hud_set_upload_progress(false, 0, NULL);
+                heap_caps_free(job.buf);
+            }
+            atomic_store(&s_ble_commit_in_progress, false);
+        }
+    }
 }
 
 static void handle_mqtt_cmd_payload(const char *data, int len)
 {
+    if (data == NULL || len <= 0) {
+        return;
+    }
     cJSON *root = cJSON_ParseWithLength(data, (size_t)len);
     if (root == NULL) {
         ESP_LOGW(TAG, "Received invalid JSON on %s", s_topic_cmd);
@@ -339,8 +443,16 @@ static void handle_mqtt_cmd_payload(const char *data, int len)
             }
         } else if (strcmp(cmd, "open_lid") == 0) {
             const cJSON *hold_item = cJSON_GetObjectItemCaseSensitive(root, "hold_s");
-            uint8_t hold_s = cJSON_IsNumber(hold_item) ? (uint8_t)hold_item->valueint
-                                                       : app_config_get()->hold_open_s;
+            uint8_t hold_s = app_config_get()->hold_open_s;
+            if (cJSON_IsNumber(hold_item)) {
+                int val = hold_item->valueint;
+                if (val < 1) {
+                    val = 1;
+                } else if (val > 60) {
+                    val = 60;
+                }
+                hold_s = (uint8_t)val;
+            }
             if (s_cmd_cbs.on_open_lid != NULL) {
                 s_cmd_cbs.on_open_lid(hold_s);
             }
@@ -360,17 +472,32 @@ static void handle_mqtt_cmd_payload(const char *data, int len)
             smartbin_config_t *cfg = app_config_get();
             const cJSON *full_cm = cJSON_GetObjectItemCaseSensitive(root, "full_cm");
             const cJSON *empty_cm = cJSON_GetObjectItemCaseSensitive(root, "empty_cm");
+            const cJSON *hold_open = cJSON_GetObjectItemCaseSensitive(root, "hold_open_s");
             const cJSON *per_s = cJSON_GetObjectItemCaseSensitive(root, "periodic_interval_s");
             const cJSON *oled_s = cJSON_GetObjectItemCaseSensitive(root, "oled_sleep_timeout_s");
             const cJSON *ui_mode = cJSON_GetObjectItemCaseSensitive(root, "oled_ui_mode");
             const cJSON *batt_cap = cJSON_GetObjectItemCaseSensitive(root, "batt_capacity_mah");
             const cJSON *batt_low = cJSON_GetObjectItemCaseSensitive(root, "batt_low_pct");
 
-            if (cJSON_IsNumber(full_cm) && full_cm->valuedouble > 1.0) {
-                cfg->full_dist_cm = (float)full_cm->valuedouble;
+            float new_full = cfg->full_dist_cm;
+            float new_empty = cfg->empty_dist_cm;
+            bool full_ok = cJSON_IsNumber(full_cm) && full_cm->valuedouble > 1.0 && full_cm->valuedouble < 400.0;
+            bool empty_ok = cJSON_IsNumber(empty_cm) && empty_cm->valuedouble > 1.0 && empty_cm->valuedouble < 400.0;
+            if (full_ok) {
+                new_full = (float)full_cm->valuedouble;
             }
-            if (cJSON_IsNumber(empty_cm) && empty_cm->valuedouble > cfg->full_dist_cm) {
-                cfg->empty_dist_cm = (float)empty_cm->valuedouble;
+            if (empty_ok) {
+                new_empty = (float)empty_cm->valuedouble;
+            }
+            if (new_full < new_empty) {
+                cfg->full_dist_cm = new_full;
+                cfg->empty_dist_cm = new_empty;
+            } else if (full_ok || empty_ok) {
+                ESP_LOGW(TAG, "Ignoring invalid calibration: full_cm (%.1f) must be < empty_cm (%.1f)",
+                         new_full, new_empty);
+            }
+            if (cJSON_IsNumber(hold_open) && hold_open->valueint >= 1 && hold_open->valueint <= 60) {
+                cfg->hold_open_s = (uint8_t)hold_open->valueint;
             }
             if (cJSON_IsNumber(per_s) && per_s->valueint >= 30) {
                 cfg->periodic_interval_s = (uint32_t)per_s->valueint;
@@ -402,13 +529,22 @@ static void handle_mqtt_cmd_payload(const char *data, int len)
         } else if (strcmp(cmd, "fetch_anim") == 0) {
             const cJSON *url_item = cJSON_GetObjectItemCaseSensitive(root, "url");
             if (cJSON_IsString(url_item) && url_item->valuestring != NULL && strlen(url_item->valuestring) > 0) {
-                anim_fetch_param_t *param = (anim_fetch_param_t *)malloc(sizeof(anim_fetch_param_t));
-                if (param != NULL) {
-                    snprintf(param->url, sizeof(param->url), "%s", url_item->valuestring);
-                    BaseType_t res = xTaskCreate(anim_fetch_http_task, "anim_fetch", 8192, param, 3, NULL);
-                    if (res != pdPASS) {
-                        ESP_LOGE(TAG, "Failed to spawn anim_fetch_http_task");
-                        free(param);
+                bool expected = false;
+                if (!atomic_compare_exchange_strong(&s_fetch_anim_in_flight, &expected, true)) {
+                    ESP_LOGW(TAG, "fetch_anim already in progress; ignoring concurrent request");
+                } else {
+                    anim_fetch_param_t *param = (anim_fetch_param_t *)malloc(sizeof(anim_fetch_param_t));
+                    if (param == NULL) {
+                        ESP_LOGE(TAG, "Failed to allocate anim_fetch_param_t");
+                        atomic_store(&s_fetch_anim_in_flight, false);
+                    } else {
+                        snprintf(param->url, sizeof(param->url), "%s", url_item->valuestring);
+                        BaseType_t res = xTaskCreate(anim_fetch_http_task, "anim_fetch", 8192, param, 3, NULL);
+                        if (res != pdPASS) {
+                            ESP_LOGE(TAG, "Failed to spawn anim_fetch_http_task");
+                            free(param);
+                            atomic_store(&s_fetch_anim_in_flight, false);
+                        }
                     }
                 }
             } else {
@@ -448,8 +584,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             break;
 
         case MQTT_EVENT_DATA:
-            if (event->topic_len > 0 &&
-                strncmp(event->topic, s_topic_cmd, (size_t)event->topic_len) == 0) {
+            if (event->topic != NULL &&
+                event->topic_len > 0 &&
+                (size_t)event->topic_len == strlen(s_topic_cmd) &&
+                memcmp(event->topic, s_topic_cmd, (size_t)event->topic_len) == 0) {
                 handle_mqtt_cmd_payload(event->data, event->data_len);
             }
             break;
@@ -507,7 +645,12 @@ static int gatt_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         } else if (uuid16 == 0xFF03) {
             return os_mbuf_append(ctxt->om, cfg->mqtt_uri, strlen(cfg->mqtt_uri));
         } else if (uuid16 == 0xFF05) {
-            return os_mbuf_append(ctxt->om, s_latest_telem_json, strlen(s_latest_telem_json));
+            char telem_copy[sizeof(s_latest_telem_json)];
+            taskENTER_CRITICAL(&s_telem_mux);
+            memcpy(telem_copy, s_latest_telem_json, sizeof(telem_copy));
+            taskEXIT_CRITICAL(&s_telem_mux);
+            telem_copy[sizeof(telem_copy) - 1] = '\0';
+            return os_mbuf_append(ctxt->om, telem_copy, strlen(telem_copy));
         }
     } else if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         uint16_t om_len = OS_MBUF_PKTLEN(ctxt->om);
@@ -556,31 +699,32 @@ static int gatt_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
             }
 
             if (s_ble_upload_buf == NULL) {
+                if (atomic_load(&s_ble_commit_in_progress)) {
+                    ESP_LOGW(TAG, "BLE 0xFF07 commit already in progress; rejecting new upload");
+                    return BLE_ATT_ERR_INSUFFICIENT_RES;
+                }
                 if (copied < sizeof(wbin_header_t)) {
                     ESP_LOGE(TAG, "BLE 0xFF07 initial packet smaller than header (%u B)", copied);
                     return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
                 }
                 wbin_header_t hdr;
+                size_t expected_total = 0;
                 memcpy(&hdr, chunk, sizeof(hdr));
-                if (memcmp(hdr.magic, WBIN_MAGIC, 4) != 0) {
-                    ESP_LOGE(TAG, "BLE 0xFF07 invalid magic: %.4s", hdr.magic);
+                if (!wbin_validate_header(&hdr, &expected_total)) {
+                    ESP_LOGE(TAG, "BLE 0xFF07 invalid header (magic=%02X %02X %02X %02X, frames=%" PRIu16 ", fps=%u, payload=%" PRIu32 ")",
+                             (unsigned char)hdr.magic[0], (unsigned char)hdr.magic[1],
+                             (unsigned char)hdr.magic[2], (unsigned char)hdr.magic[3],
+                             hdr.num_frames, (unsigned)hdr.target_fps, hdr.payload_bytes);
                     return BLE_ATT_ERR_UNLIKELY;
                 }
-                if (hdr.num_frames < WBIN_MIN_FRAMES || hdr.num_frames > WBIN_MAX_FRAMES) {
-                    ESP_LOGE(TAG, "BLE 0xFF07 invalid frame count: %" PRIu16, hdr.num_frames);
-                    return BLE_ATT_ERR_UNLIKELY;
-                }
-                s_ble_upload_total = sizeof(wbin_header_t) + (size_t)hdr.payload_bytes;
-                if (s_ble_upload_total > 1048576) {
-                    ESP_LOGE(TAG, "BLE 0xFF07 upload exceeds partition limit: %zu", s_ble_upload_total);
-                    return BLE_ATT_ERR_UNLIKELY;
-                }
+                s_ble_upload_total = expected_total;
                 s_ble_upload_buf = (uint8_t *)heap_caps_malloc(s_ble_upload_total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                 if (s_ble_upload_buf == NULL) {
                     s_ble_upload_buf = (uint8_t *)heap_caps_malloc(s_ble_upload_total, MALLOC_CAP_8BIT);
                 }
                 if (s_ble_upload_buf == NULL) {
                     ESP_LOGE(TAG, "BLE 0xFF07 failed to allocate %zu bytes in PSRAM", s_ble_upload_total);
+                    s_ble_upload_total = 0;
                     return BLE_ATT_ERR_INSUFFICIENT_RES;
                 }
                 s_ble_upload_received = 0;
@@ -599,22 +743,30 @@ static int gatt_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
             oled_hud_set_upload_progress(true, pct, "BLE");
 
             if (s_ble_upload_received >= s_ble_upload_total) {
-                wbin_header_t hdr;
-                memcpy(&hdr, s_ble_upload_buf, sizeof(hdr));
-                uint32_t computed_crc = esp_rom_crc32_le(0, s_ble_upload_buf + sizeof(wbin_header_t), hdr.payload_bytes);
-                if (computed_crc == hdr.crc32) {
-                    ESP_LOGI(TAG, "BLE 0xFF07 stream complete (%zu bytes), CRC valid (0x%08" PRIx32 "), committing",
-                             s_ble_upload_total, computed_crc);
-                    oled_anim_commit_and_reload(s_ble_upload_buf, s_ble_upload_total);
-                } else {
-                    ESP_LOGE(TAG, "BLE 0xFF07 CRC mismatch: computed 0x%08" PRIx32 " != declared 0x%08" PRIx32,
-                             computed_crc, hdr.crc32);
-                }
-                oled_hud_set_upload_progress(false, 0, NULL);
-                heap_caps_free(s_ble_upload_buf);
+                ble_anim_commit_job_t job = {
+                    .buf = s_ble_upload_buf,
+                    .total_len = s_ble_upload_total,
+                };
                 s_ble_upload_buf = NULL;
                 s_ble_upload_received = 0;
                 s_ble_upload_total = 0;
+
+                bool expected = false;
+                if (s_ble_commit_queue != NULL &&
+                    atomic_compare_exchange_strong(&s_ble_commit_in_progress, &expected, true)) {
+                    if (xQueueSend(s_ble_commit_queue, &job, 0) != pdTRUE) {
+                        ESP_LOGE(TAG, "BLE 0xFF07 failed to enqueue commit job");
+                        atomic_store(&s_ble_commit_in_progress, false);
+                        oled_hud_set_upload_progress(false, 0, NULL);
+                        heap_caps_free(job.buf);
+                        return BLE_ATT_ERR_INSUFFICIENT_RES;
+                    }
+                } else {
+                    ESP_LOGW(TAG, "BLE 0xFF07 commit worker busy or unavailable; dropping upload");
+                    oled_hud_set_upload_progress(false, 0, NULL);
+                    heap_caps_free(job.buf);
+                    return BLE_ATT_ERR_INSUFFICIENT_RES;
+                }
             }
             return 0;
         }
@@ -878,7 +1030,7 @@ static void boot_btn_task(void *arg)
             release_debounce = 0;
             hold_ms += 50U;
 
-            if (hold_ms == 50U) {
+            if (hold_ms == 100U) {
                 oled_dancing_cat_notify_activity();
             }
 
@@ -920,7 +1072,7 @@ static void boot_btn_task(void *arg)
         } else if (hold_ms > 0U) {
             release_debounce++;
             if (release_debounce >= 2U) {
-                if (!reset_triggered && hold_ms >= 50U) {
+                if (!reset_triggered && hold_ms >= 100U) {
                     oled_dancing_cat_notify_activity();
                     ble_start_advertising();
                     hud_sync_net();
@@ -1022,6 +1174,25 @@ esp_err_t net_ble_mqtt_init(const net_cmd_callbacks_t *cbs)
     };
     esp_timer_create(&retry_timer_args, &s_wifi_retry_timer);
 
+    /* Start worker queue & task for offloaded BLE 0xFF07 flash commits */
+    s_ble_commit_queue = xQueueCreate(1, sizeof(ble_anim_commit_job_t));
+    if (s_ble_commit_queue != NULL) {
+        BaseType_t q_task_ok = xTaskCreatePinnedToCore(
+            ble_anim_commit_task,
+            "ble_anim_commit",
+            4096,
+            NULL,
+            3,
+            NULL,
+            0
+        );
+        if (q_task_ok != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create ble_anim_commit_task");
+            vQueueDelete(s_ble_commit_queue);
+            s_ble_commit_queue = NULL;
+        }
+    }
+
     /* Start dedicated Core 0 FreeRTOS task for onboard BOOT button (GPIO 0) */
     xTaskCreatePinnedToCore(
         boot_btn_task,
@@ -1068,11 +1239,23 @@ esp_err_t net_ble_mqtt_publish_telemetry(const smartbin_telemetry_t *telemetry)
     }
 
     hud_sync_net();
-    format_telemetry_json(telemetry, s_latest_telem_json, sizeof(s_latest_telem_json));
+
+    char json_buf[sizeof(s_latest_telem_json)];
+    if (!format_telemetry_json(telemetry, json_buf, sizeof(json_buf))) {
+        ESP_LOGW(TAG, "Failed to format telemetry JSON; skipping publish");
+        if (!s_mqtt_connected || s_mqtt_client == NULL) {
+            ringbuf_push(telemetry);
+        }
+        return ESP_ERR_NO_MEM;
+    }
+
+    taskENTER_CRITICAL(&s_telem_mux);
+    memcpy(s_latest_telem_json, json_buf, sizeof(s_latest_telem_json));
+    taskEXIT_CRITICAL(&s_telem_mux);
 
     /* Notify connected BLE GATT client if any (works offline!) */
     if (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_telem_val_handle != 0) {
-        struct os_mbuf *om = ble_hs_mbuf_from_flat(s_latest_telem_json, strlen(s_latest_telem_json));
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(json_buf, strlen(json_buf));
         if (om != NULL) {
             ble_gatts_notify_custom(s_ble_conn_handle, s_telem_val_handle, om);
         }
@@ -1080,7 +1263,7 @@ esp_err_t net_ble_mqtt_publish_telemetry(const smartbin_telemetry_t *telemetry)
 
     /* Publish via MQTT if connected, or store in PSRAM ring buffer if offline */
     if (s_mqtt_connected && s_mqtt_client != NULL) {
-        esp_mqtt_client_publish(s_mqtt_client, s_topic_telemetry, s_latest_telem_json, 0, 1, 0);
+        esp_mqtt_client_publish(s_mqtt_client, s_topic_telemetry, json_buf, 0, 1, 0);
         if (telemetry->full_alert) {
             esp_mqtt_client_publish(s_mqtt_client, s_topic_alert,
                                     "{\"alert\":\"bin_full\",\"fill_percent\":100}", 0, 1, 1);
@@ -1088,10 +1271,10 @@ esp_err_t net_ble_mqtt_publish_telemetry(const smartbin_telemetry_t *telemetry)
             esp_mqtt_client_publish(s_mqtt_client, s_topic_alert,
                                     "{\"alert\":\"cleared\"}", 0, 1, 1);
         }
-        ESP_LOGI(TAG, "Published MQTT telemetry: %s", s_latest_telem_json);
+        ESP_LOGI(TAG, "Published MQTT telemetry: %s", json_buf);
     } else {
         ringbuf_push(telemetry);
-        ESP_LOGW(TAG, "MQTT offline; buffered telemetry in PSRAM: %s", s_latest_telem_json);
+        ESP_LOGW(TAG, "MQTT offline; buffered telemetry in PSRAM: %s", json_buf);
     }
     return ESP_OK;
 }
