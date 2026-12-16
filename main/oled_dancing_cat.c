@@ -45,10 +45,13 @@ static uint8_t s_upload_percent = 0;
 static char s_upload_transport[16] = {0};
 static uint8_t s_composite_fb[OLED_FB_BYTES];
 
-static volatile uint32_t s_sleep_timeout_s = 0;
-static volatile int64_t s_last_activity_us = 0;
+static uint32_t s_sleep_timeout_s = 0;
+static int64_t s_last_activity_us = 0;
+static bool s_power_off = false;
 static bool s_display_sleeping = false;
 static bool s_hw_inverted = false;
+static bool s_oled_task_started = false;
+static SemaphoreHandle_t s_power_off_ack_sem = NULL;
 
 static portMUX_TYPE s_hud_mux = portMUX_INITIALIZER_UNLOCKED;
 static oled_ui_mode_t s_ui_mode = OLED_UI_MODE_HUD_MASCOT;
@@ -130,17 +133,29 @@ static void oled_set_hw_invert(bool invert)
     }
 }
 
-static void oled_detach_device(void)
+static bool oled_detach_device(void)
 {
     if (s_oled_dev != NULL) {
-        if (smartbin_i2c_lock(OLED_I2C_LOCK_MS)) {
-            (void)i2c_master_bus_rm_device(s_oled_dev);
-            smartbin_i2c_unlock();
+        if (!smartbin_i2c_lock(OLED_I2C_LOCK_MS)) {
+            ESP_LOGW(TAG, "Timed out locking I2C bus during OLED detach; keeping handle");
+            s_oled_ready = false;
+            return false;
         }
-        s_oled_dev = NULL;
+        esp_err_t err = i2c_master_bus_rm_device(s_oled_dev);
+        if (err == ESP_OK) {
+            s_oled_dev = NULL;
+        } else {
+            ESP_LOGW(TAG, "i2c_master_bus_rm_device(OLED) failed: %s", esp_err_to_name(err));
+        }
+        smartbin_i2c_unlock();
+        if (s_oled_dev != NULL) {
+            s_oled_ready = false;
+            return false;
+        }
     }
     s_oled_ready = false;
     s_oled_addr = 0;
+    return true;
 }
 
 static esp_err_t oled_hw_init(void)
@@ -151,7 +166,9 @@ static esp_err_t oled_hw_init(void)
         return ESP_ERR_INVALID_STATE;
     }
 
-    oled_detach_device();
+    if (!oled_detach_device()) {
+        return ESP_ERR_TIMEOUT;
+    }
 
     /* Probe configured OLED address first, then alternate 0x3C <-> 0x3D */
     uint16_t primary_addr = CONFIG_SMARTBIN_OLED_I2C_ADDR;
@@ -385,7 +402,8 @@ static void render_boot_splash(uint8_t *fb, const oled_hud_state_t *st, int boot
         }
     } else {
         /* Sequential POST Checklist */
-        oled_fb_draw_text(fb, 2, 13, "[OK] 8MB PSRAM 85Fr", true, 1);
+        snprintf(line, sizeof(line), "[OK] 8MB PSRAM %" PRIu16 "Fr", oled_dancing_cat_get_num_frames());
+        oled_fb_draw_text(fb, 2, 13, line, true, 1);
         if (boot_frame >= 13) {
             oled_fb_draw_text(fb, 2, 23, "[OK] PIR+SG90+SR04", true, 1);
         }
@@ -703,20 +721,40 @@ static void oled_anim_task(void *arg)
 
     while (1) {
         int64_t now_us = esp_timer_get_time();
-        uint32_t timeout_s = s_sleep_timeout_s;
-
-        /* Battery-saver 0xAE display sleep handling (disabled during boot splash, modal, or upload) */
+        uint32_t timeout_s = 0;
+        int64_t last_activity_us = 0;
         bool upload_active_check = false;
-        taskENTER_CRITICAL(&s_hud_mux);
-        upload_active_check = s_upload_active;
-        taskEXIT_CRITICAL(&s_hud_mux);
+        bool power_off = false;
 
+        taskENTER_CRITICAL(&s_hud_mux);
+        power_off = s_power_off;
+        timeout_s = s_sleep_timeout_s;
+        upload_active_check = s_upload_active;
         if (upload_active_check) {
             s_last_activity_us = now_us;
         }
+        last_activity_us = s_last_activity_us;
+        taskEXIT_CRITICAL(&s_hud_mux);
 
+        /* Deep-sleep shutdown: send 0xAE once, signal Core 0, and stop touching I2C */
+        if (power_off) {
+            if (!s_display_sleeping) {
+                oled_set_hw_invert(false);
+                (void)oled_send_cmd(0xAE);
+                s_display_sleeping = true;
+                ESP_LOGI(TAG, "OLED powered off (0xAE) for deep sleep");
+            }
+            if (s_power_off_ack_sem != NULL) {
+                xSemaphoreGive(s_power_off_ack_sem);
+            }
+            vTaskDelay(pdMS_TO_TICKS(200));
+            last_wake = xTaskGetTickCount();
+            continue;
+        }
+
+        /* Battery-saver 0xAE display sleep handling (disabled during boot splash, modal, or upload) */
         if (timeout_s > 0 && boot_frame >= OLED_BOOT_SPLASH_FRAMES && !upload_active_check) {
-            int64_t idle_us = now_us - s_last_activity_us;
+            int64_t idle_us = now_us - last_activity_us;
             if (idle_us > ((int64_t)timeout_s * 1000000LL)) {
                 if (!s_display_sleeping) {
                     oled_set_hw_invert(false);
@@ -808,6 +846,13 @@ static void oled_anim_task(void *arg)
                                          now_us, modal_start, modal_expire);
         }
 
+        taskENTER_CRITICAL(&s_hud_mux);
+        power_off = s_power_off;
+        taskEXIT_CRITICAL(&s_hud_mux);
+        if (power_off) {
+            continue;
+        }
+
         if (!s_oled_ready || s_oled_consec_errors >= OLED_ERR_REINIT_THRESH) {
             if ((now_us - s_oled_last_recovery_us) >= OLED_RECOVERY_INTERVAL_US) {
                 s_oled_last_recovery_us = now_us;
@@ -822,10 +867,20 @@ static void oled_anim_task(void *arg)
 
         oled_flush_frame(s_composite_fb);
 
-        uint16_t num_frames = s_active_num_frames > 0 ? s_active_num_frames : DANCING_CAT_NUM_FRAMES;
+        uint16_t num_frames = DANCING_CAT_NUM_FRAMES;
+        uint8_t fps = 15;
+        if (s_anim_mutex != NULL) {
+            xSemaphoreTake(s_anim_mutex, portMAX_DELAY);
+        }
+        if (s_active_num_frames > 0) {
+            num_frames = s_active_num_frames;
+        }
+        fps = s_active_fps;
+        if (s_anim_mutex != NULL) {
+            xSemaphoreGive(s_anim_mutex);
+        }
         frame_idx = (frame_idx + 1) % num_frames;
 
-        uint8_t fps = s_active_fps;
         if (fps < 5 || fps > 30) {
             fps = 15;
         }
@@ -839,12 +894,18 @@ static void oled_anim_task(void *arg)
 
 esp_err_t oled_dancing_cat_start(uint32_t sleep_timeout_s)
 {
+    int64_t now_us = esp_timer_get_time();
+    taskENTER_CRITICAL(&s_hud_mux);
     s_sleep_timeout_s = sleep_timeout_s;
-    s_last_activity_us = esp_timer_get_time();
+    s_last_activity_us = now_us;
+    s_power_off = false;
+    taskEXIT_CRITICAL(&s_hud_mux);
 
     smartbin_config_t *cfg = app_config_get();
     if (cfg != NULL && cfg->oled_ui_mode <= (uint8_t)OLED_UI_MODE_MASCOT_ONLY) {
+        taskENTER_CRITICAL(&s_hud_mux);
         s_ui_mode = (oled_ui_mode_t)cfg->oled_ui_mode;
+        taskEXIT_CRITICAL(&s_hud_mux);
     }
 
     if (s_anim_mutex == NULL) {
@@ -853,6 +914,16 @@ esp_err_t oled_dancing_cat_start(uint32_t sleep_timeout_s)
             ESP_LOGE(TAG, "Failed to create s_anim_mutex");
             return ESP_ERR_NO_MEM;
         }
+    }
+
+    if (s_power_off_ack_sem == NULL) {
+        s_power_off_ack_sem = xSemaphoreCreateBinary();
+        if (s_power_off_ack_sem == NULL) {
+            ESP_LOGE(TAG, "Failed to create s_power_off_ack_sem");
+            return ESP_ERR_NO_MEM;
+        }
+    } else {
+        (void)xSemaphoreTake(s_power_off_ack_sem, 0);
     }
 
     /* Pre-render compiled dancing cat frames into PSRAM fallback buffer */
@@ -883,7 +954,7 @@ esp_err_t oled_dancing_cat_start(uint32_t sleep_timeout_s)
     oled_hw_init();
 
     /* Attempt to load custom animation from anim_data partition into PSRAM */
-    oled_dancing_cat_reload_anim();
+    (void)oled_dancing_cat_reload_anim();
 
     BaseType_t res = xTaskCreatePinnedToCore(
         oled_anim_task,
@@ -894,25 +965,42 @@ esp_err_t oled_dancing_cat_start(uint32_t sleep_timeout_s)
         NULL,
         1 /* Core 1 */
     );
+    s_oled_task_started = (res == pdPASS);
     return (res == pdPASS) ? ESP_OK : ESP_FAIL;
 }
 
 void oled_dancing_cat_notify_activity(void)
 {
-    s_last_activity_us = esp_timer_get_time();
+    int64_t now_us = esp_timer_get_time();
+    taskENTER_CRITICAL(&s_hud_mux);
+    s_last_activity_us = now_us;
+    taskEXIT_CRITICAL(&s_hud_mux);
 }
 
 void oled_dancing_cat_set_sleep_timeout(uint32_t sleep_timeout_s)
 {
+    int64_t now_us = esp_timer_get_time();
+    taskENTER_CRITICAL(&s_hud_mux);
     s_sleep_timeout_s = sleep_timeout_s;
-    s_last_activity_us = esp_timer_get_time();
+    s_last_activity_us = now_us;
+    taskEXIT_CRITICAL(&s_hud_mux);
 }
 
 void oled_dancing_cat_power_off(void)
 {
-    oled_set_hw_invert(false);
-    oled_send_cmd(0xAE);
-    s_display_sleeping = true;
+    taskENTER_CRITICAL(&s_hud_mux);
+    s_power_off = true;
+    taskEXIT_CRITICAL(&s_hud_mux);
+
+    if (s_oled_task_started && s_power_off_ack_sem != NULL) {
+        if (xSemaphoreTake(s_power_off_ack_sem, pdMS_TO_TICKS(500)) != pdTRUE) {
+            ESP_LOGW(TAG, "Timed out waiting for Core 1 OLED task to halt for power-off");
+        }
+    } else {
+        oled_set_hw_invert(false);
+        (void)oled_send_cmd(0xAE);
+        s_display_sleeping = true;
+    }
 }
 
 void oled_hud_set_ui_mode(oled_ui_mode_t mode)
@@ -936,9 +1024,15 @@ void oled_hud_update(const oled_hud_state_t *state)
 void oled_hud_set_network_state(const char *device_id, bool wifi_connected,
                                 bool mqtt_connected, bool ble_active, int8_t wifi_rssi)
 {
+    char dev_id_buf[sizeof(s_hud_state.device_id)];
+    bool has_dev_id = (device_id != NULL && device_id[0] != '\0');
+    if (has_dev_id) {
+        snprintf(dev_id_buf, sizeof(dev_id_buf), "%s", device_id);
+    }
+
     taskENTER_CRITICAL(&s_hud_mux);
-    if (device_id != NULL && device_id[0] != '\0') {
-        snprintf(s_hud_state.device_id, sizeof(s_hud_state.device_id), "%s", device_id);
+    if (has_dev_id) {
+        memcpy(s_hud_state.device_id, dev_id_buf, sizeof(s_hud_state.device_id));
     }
     s_hud_state.wifi_connected = wifi_connected;
     s_hud_state.mqtt_connected = mqtt_connected;
@@ -988,13 +1082,18 @@ void oled_hud_set_battery_state(bool present, uint8_t soc_pct, float voltage_v,
 void oled_hud_show_warning(oled_warn_code_t code, const char *line1,
                            const char *line2, uint32_t duration_ms)
 {
+    char l1_buf[sizeof(s_modal_line1)];
+    char l2_buf[sizeof(s_modal_line2)];
+    snprintf(l1_buf, sizeof(l1_buf), "%s", (line1 != NULL) ? line1 : "");
+    snprintf(l2_buf, sizeof(l2_buf), "%s", (line2 != NULL) ? line2 : "");
+
     int64_t now_us = esp_timer_get_time();
-    s_last_activity_us = now_us;
 
     taskENTER_CRITICAL(&s_hud_mux);
+    s_last_activity_us = now_us;
     s_modal_code = code;
-    snprintf(s_modal_line1, sizeof(s_modal_line1), "%s", (line1 != NULL) ? line1 : "");
-    snprintf(s_modal_line2, sizeof(s_modal_line2), "%s", (line2 != NULL) ? line2 : "");
+    memcpy(s_modal_line1, l1_buf, sizeof(s_modal_line1));
+    memcpy(s_modal_line2, l2_buf, sizeof(s_modal_line2));
     s_modal_start_us = now_us;
     s_modal_expire_us = now_us + ((int64_t)duration_ms * 1000LL);
     taskEXIT_CRITICAL(&s_hud_mux);
@@ -1002,16 +1101,20 @@ void oled_hud_show_warning(oled_warn_code_t code, const char *line1,
 
 void oled_hud_set_upload_progress(bool active, uint8_t percent, const char *transport_name)
 {
+    char transport_buf[sizeof(s_upload_transport)];
+    if (transport_name != NULL) {
+        snprintf(transport_buf, sizeof(transport_buf), "%s", transport_name);
+    } else {
+        transport_buf[0] = '\0';
+    }
+
+    int64_t now_us = esp_timer_get_time();
     taskENTER_CRITICAL(&s_hud_mux);
     s_upload_active = active;
     s_upload_percent = (percent > 100U) ? 100U : percent;
-    if (transport_name != NULL) {
-        snprintf(s_upload_transport, sizeof(s_upload_transport), "%s", transport_name);
-    } else {
-        s_upload_transport[0] = '\0';
-    }
+    memcpy(s_upload_transport, transport_buf, sizeof(s_upload_transport));
+    s_last_activity_us = now_us;
     taskEXIT_CRITICAL(&s_hud_mux);
-    oled_dancing_cat_notify_activity();
 }
 
 esp_err_t oled_dancing_cat_reload_anim(void)
@@ -1050,7 +1153,8 @@ esp_err_t oled_dancing_cat_reload_anim(void)
 
     ESP_LOGI(TAG, "Custom animation not loaded (%s), using default dancing cat fallback",
              esp_err_to_name(err));
-    return oled_dancing_cat_reset_anim();
+    (void)oled_dancing_cat_reset_anim();
+    return (err != ESP_OK) ? err : ESP_FAIL;
 }
 
 esp_err_t oled_dancing_cat_reset_anim(void)
@@ -1113,7 +1217,11 @@ esp_err_t oled_anim_load_from_partition(void)
 
 esp_err_t oled_anim_reset_to_default(void)
 {
-    anim_storage_erase();
+    esp_err_t err = anim_storage_erase();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to erase custom animation partition: %s", esp_err_to_name(err));
+        return err;
+    }
     return oled_dancing_cat_reset_anim();
 }
 
