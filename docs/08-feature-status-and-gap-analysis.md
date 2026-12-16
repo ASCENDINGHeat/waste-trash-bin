@@ -130,7 +130,7 @@ Gap B is **100% implemented, verified, and complete** for the `v2.0.0` release a
      - Sector erase (`0x1000`) and flash writing with boundary validation.
   3. **Embedded Tri-Mode Local LAN Server & mDNS (`main/lan_server.h`, `main/lan_server.c`)**:
      - Embedded `esp_http_server` on port 80 launched on `IP_EVENT_STA_GOT_IP`.
-     - mDNS responder broadcasting `_waste._tcp` on port 80 under hostname `smartbin_s3_<mac>`.
+     - mDNS responder broadcasting `_waste._tcp` on port 80 under hostname `smartbin_s3_<mac6>` with TXT records (`version=2.0.0`, `proto=v2`, `device_id=smartbin_s3_<mac6>`, `type=receptacle`).
      - High-speed REST API: `GET /api/status`, `POST /api/oled/upload`, `POST /api/oled/reset`, `POST /api/lid`, `POST /api/measure`, and `POST /api/config`.
   4. **Multi-Transport Upload & Remote Commands (`main/net_ble_mqtt.c`)**:
      - BLE GATT characteristic `0xFF07` (UUID `0000ff07-0000-1000-8000-00805f9b34fb`) supporting 244-byte chunked streaming with progressive reassembly and real-time OLED upload progress HUD display.
@@ -148,7 +148,7 @@ Gap B is **100% implemented, verified, and complete** for the `v2.0.0` release a
   7. **Deterministic Verification Suite (`tools/`)**:
      - `tools/verify_gap_b.mjs`: 30-assertion deterministic test suite covering binary container, CRC32 vectors, corner-case rejection, BLE/HTTP streaming simulation, and static code compliance.
      - `tools/verify_partitions.mjs`: 8-assertion partition geometry and alignment verifier.
-     - `companion_app/test/widget_test.dart`: 16 automated unit and widget tests across 7 test groups covering `.wbin` packing, IEEE 802.3 CRC32 vectors, Tri-Mode fallback precedence, and upload UI flows.
+     - `companion_app/test/widget_test.dart`: 23 automated unit and widget tests across 8 test groups covering `.wbin` packing, IEEE 802.3 CRC32 vectors, Tri-Mode fallback & pinning, multi-device isolation/migration, and upload/connectivity UI flows.
 
 ### Gap C — Minor Documentation & Schema Alignments (**Partially Resolved in `v2.0.0`**)
 - **MQTT `configure` Schema Unified**: Both firmware (`net_ble_mqtt.c`) and mobile model (`telemetry.dart`) support `"oled_sleep_timeout_s": <int>` and `"oled_ui_mode": "hud_mascot" | "split_dashboard" | "mascot_only"`, fully documented in [`docs/03-connectivity-ble-and-mqtt.md`](./03-connectivity-ble-and-mqtt.md) § 3.3.

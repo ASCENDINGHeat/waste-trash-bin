@@ -26,7 +26,7 @@ stateDiagram-v2
 - Uses $< 50\%$ of the RAM required by Bluedroid and integrates cleanly with ESP32-S3 Octal PSRAM (`CONFIG_BT_NIMBLE_ENABLED=y`).
 - Active in three scenarios:
   1. **Initial Setup**: First boot when NVS (`net_cfg` namespace) has no Wi-Fi credentials.
-  2. **Wi-Fi Failover**: Automatically starts advertising (`SmartBin-S3-XXXX`) whenever Wi-Fi fails to connect after 5 attempts or stays disconnected for $> 30\text{ seconds}$.
+  2. **Wi-Fi Failover**: Automatically starts advertising (`smartbin_s3_<mac6>`) whenever Wi-Fi fails to connect after 5 attempts or stays disconnected for $> 30\text{ seconds}$.
   3. **Onboard `BOOT` (`GPIO 0`) Button Task (`boot_btn_task`)**: Polled on Core 0 at `50 ms` with `100 ms` release debounce:
      - **Short press ($< 3\text{ s}$)**: Starts BLE GATT advertising even if Wi-Fi is already connected and displays an `OLED_WARN_BLE_ACTIVE` (`[i] BLE & STATUS`) modal showing the BLE short ID and current IP (or `Ready to Pair!`).
      - **Hold countdown ($0.8\text{–}2.9\text{ s}$)**: Updates the OLED with a live `Reset WiFi: X.Xs` countdown modal.
@@ -105,10 +105,11 @@ Built using the `espressif/cjson` managed component:
     "cmd": "configure",
     "full_cm": 10.0,
     "empty_cm": 30.0,
+    "hold_open_s": 3,
     "periodic_interval_s": 900,
     "oled_sleep_timeout_s": 60,
     "oled_ui_mode": "hud_mascot",
-    "batt_capacity_mah": 1000,
+    "batt_capacity_mah": 2400,
     "batt_low_pct": 15
   }
   ```
@@ -145,7 +146,7 @@ mqtt://<YOUR_FLESPI_TOKEN>@mqtt.flespi.io:1883
 ### Step 3 — Provision the ESP32-S3 & Connect the Companion App
 
 #### Option A: Via the W.A.S.T.E. Flutter Companion App (No Re-flashing Needed)
-1. Power on the `YD-ESP32-23` (`ESP32-S3`). If Wi-Fi is not yet configured, the onboard RGB LED (`GPIO 48`) glows **Blue** and advertises **`SmartBin-S3-XXXX`** over BLE (short-press **`BOOT` (`GPIO 0`)** anytime to enable BLE advertising and show the BLE short ID on the OLED).
+1. Power on the `YD-ESP32-23` (`ESP32-S3`). If Wi-Fi is not yet configured, the onboard RGB LED (`GPIO 48`) glows **Blue** and advertises **`smartbin_s3_<mac6>`** over BLE (short-press **`BOOT` (`GPIO 0`)** anytime to enable BLE advertising and show the BLE short ID on the OLED).
 2. Open the **W.A.S.T.E. Companion App** and tap the **Antenna icon (`Connections (LAN, MQTT, BLE)`)** or the transport status badge in the top-right corner.
 3. Under **1. Local LAN HTTP (`:80` / mDNS)** *(once on the same Wi-Fi)*:
    - Enter the node's IP or tap **`Use .local`** / **`Find .local`**, then tap **`Connect LAN`**.
@@ -154,7 +155,7 @@ mqtt://<YOUR_FLESPI_TOKEN>@mqtt.flespi.io:1883
    - Paste your 64-character token into **`Flespi Token / MQTT Username`**.
    - Tap **`Connect MQTT`** — the phone app automatically builds `mqtt://<TOKEN>@mqtt.flespi.io:1883` and connects using MQTT 3.1.1.
 5. Under **3. Direct BLE GATT (`0xFF00`)**:
-   - Tap **`Scan BLE`** and tap **`Connect`** next to `SmartBin-S3-XXXX`.
+   - Tap **`Scan BLE`** and tap **`Connect`** next to `smartbin_s3_<mac6>`.
 6. Under **4. Provision ESP32-S3 NVS over BLE**:
    - Enter your **2.4 GHz Wi-Fi SSID** and **Password**.
    - Tap **`Write to ESP32-S3 NVS & Connect Wi-Fi`** — this writes your Wi-Fi credentials (`0xFF01`/`0xFF02`) and the full Flespi token URI (`0xFF03`) into the ESP32-S3's NVS flash and triggers immediate connection (`0xFF04`).
@@ -224,12 +225,12 @@ When connected to Wi-Fi STA, the firmware initializes mDNS responder services vi
 - **Service Name**: `_waste`
 - **Protocol**: `_tcp`
 - **Port**: `80`
-- **Hostname**: `smartbin_s3_<mac>` (e.g. `smartbin_s3_a1b2c3.local`)
+- **Hostname**: `smartbin_s3_<mac6>` (e.g. `smartbin_s3_a1b2c3.local`)
 - **TXT Records**:
-  - `vendor=ASCENDINGHeat`
-  - `model=WASTE_S3_N16R8`
   - `version=2.0.0`
-  - `device_id=smartbin_s3_<mac>`
+  - `proto=v2`
+  - `device_id=smartbin_s3_<mac6>`
+  - `type=receptacle`
 
 The Flutter Companion App uses mDNS network service discovery to automatically locate W.A.S.T.E. receptacles on the local subnet without requiring users to find or configure IP addresses manually.
 
@@ -242,11 +243,11 @@ The embedded HTTP server operates on port 80 and is launched automatically upon 
 | Method | URI Path | Request Payload | Response Schema | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | **`GET`** | `/api/status` | None | JSON object | Returns live telemetry, node health, and animation state |
-| **`POST`** | `/api/oled/upload` | Raw binary `.wbin` stream | `{"status":"ok","frames":N,"crc32":"0x..."}` | Streams `.wbin` into PSRAM, verifies CRC32, and writes to `anim_data` partition |
-| **`POST`** | `/api/oled/reset` | Optional JSON / empty | `{"status":"ok"}` | Erases custom animation from flash; restores compiled mascot |
-| **`POST`** | `/api/lid` | `{"action":"open"}` or `{"action":"close"}` | `{"status":"ok","action":"..."}` | Actuates `SG90` servo open or close |
-| **`POST`** | `/api/measure` | Optional JSON / empty | `{"status":"ok","fill_percent":N,"distance_cm":F}` | Triggers immediate 5-ping median ultrasonic distance measurement |
-| **`POST`** | `/api/config` | JSON config object | `{"status":"ok"}` | Updates fill thresholds, periodic intervals, and OLED display modes |
+| **`POST`** | `/api/oled/upload` | Raw binary `.wbin` stream | `{"status":"ok","frames":N,"target_fps":F,"crc32":"0x..."}` | Streams `.wbin` into PSRAM, verifies CRC32, and writes to `anim_data` partition |
+| **`POST`** | `/api/oled/reset` | Optional JSON / empty | `{"status":"ok","animation":"default"}` | Erases custom animation from flash; restores compiled mascot |
+| **`POST`** | `/api/lid` | `{"action":"open","hold_s":5}` or `{"action":"close"}` | `{"status":"ok","lid_state":"opening"}` / `{"status":"ok","lid_state":"closing"}` | Triggers FSM remote lid open (with clamped `1..60` s hold) or remote close |
+| **`POST`** | `/api/measure` | Optional JSON / empty | `{"status":"ok","message":"measurement_triggered"}` | Triggers immediate 5-ping median ultrasonic distance measurement |
+| **`POST`** | `/api/config` | JSON config object | `{"status":"ok"}` | Updates fill thresholds, periodic intervals, battery settings, and OLED display modes |
 
 #### Detailed JSON Schemas
 
@@ -256,6 +257,11 @@ The embedded HTTP server operates on port 80 and is launched automatically upon 
      "status": "ok",
      "device_id": "smartbin_s3_a1b2c3",
      "ip": "192.168.1.42",
+     "trigger": "lid_close",
+     "fill_percent": 75,
+     "distance_cm": 15.0,
+     "full_alert": false,
+     "lid_state": "closed",
      "wifi_rssi": -58,
      "uptime_s": 3600,
      "open_cycles": 42,
@@ -264,14 +270,14 @@ The embedded HTTP server operates on port 80 and is launched automatically upon 
      "anim_frames": 85,
      "periodic_interval_s": 900,
      "oled_sleep_timeout_s": 60,
-     "oled_ui_mode": 0,
+     "oled_ui_mode": "hud_mascot",
      "battery_present": true,
      "battery_pct": 84,
      "battery_v": 3.92,
      "battery_ma": 142.5,
      "battery_charging": false,
      "battery_low": false,
-     "batt_capacity_mah": 1000,
+     "batt_capacity_mah": 2400,
      "batt_low_pct": 15
    }
    ```
@@ -284,20 +290,22 @@ The embedded HTTP server operates on port 80 and is launched automatically upon 
      {
        "status": "ok",
        "frames": 85,
-       "crc32": "0xCBF43926"
+       "target_fps": 15,
+       "crc32": "0xcbf43926"
      }
      ```
-   - Errors: `400 Bad Request` if magic header is not `"WGF1"`, if frame count exceeds 512, or if CRC32 check fails.
+   - Errors: `400 Bad Request` if magic header is not `"WGF1"`, if frame count exceeds 512, or if CRC32 check fails; `413 Payload Too Large` if size exceeds `524,304` bytes.
 
 3. **`POST /api/config` Request**:
    ```json
    {
      "full_cm": 10.0,
      "empty_cm": 30.0,
+     "hold_open_s": 3,
      "periodic_interval_s": 900,
      "oled_sleep_timeout_s": 60,
      "oled_ui_mode": "hud_mascot",
-     "batt_capacity_mah": 1000,
+     "batt_capacity_mah": 2400,
      "batt_low_pct": 15
    }
    ```
@@ -347,6 +355,4 @@ To allow remote animation provisioning over cloud infrastructure, `smartbin/<dev
      "cmd": "reset_anim"
    }
    ```
-   - Invokes `anim_storage_erase()` to clear `anim_data` sector 0.
-   - Immediately reloads the compiled 85-frame Hololive Risu / Dancing Cat mascot (`dancing_cat_frames.h`).
-   - Publishes confirmation to `smartbin/<device_id>/status`.
+   - Invokes `oled_anim_reset_to_default()`, which erases `anim_data` via `anim_storage_erase()` and immediately restores the compiled 85-frame Hololive Risu / Dancing Cat mascot (`dancing_cat_frames.h`).

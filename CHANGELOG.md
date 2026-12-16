@@ -15,9 +15,9 @@ All notable changes to **W.A.S.T.E.** (**W**aste **A**utomation and **S**ensing 
 
 #### 1. Embedded Tri-Mode Local LAN Server & mDNS Discovery (`main/lan_server.c`, `main/lan_server.h`)
 - **Embedded HTTP REST Server (`esp_http_server`)**: Runs on port 80, automatically started upon `IP_EVENT_STA_GOT_IP` and stopped gracefully on STA disconnect.
-- **mDNS Service Advertisement (`espressif/mdns`)**: Broadcasts service `_waste._tcp` on port 80 under hostname `smartbin_s3_<mac>` with TXT records (`vendor=ASCENDINGHeat`, `model=WASTE_S3_N16R8`, `version=2.0.0`, `device_id=smartbin_s3_<mac>`).
+- **mDNS Service Advertisement (`espressif/mdns`)**: Broadcasts service `_waste._tcp` on port 80 under hostname `smartbin_s3_<mac6>` with TXT records (`version=2.0.0`, `proto=v2`, `device_id=smartbin_s3_<mac6>`, `type=receptacle`).
 - **Full REST API Suite**:
-  - `GET /api/status`: Returns real-time JSON telemetry (`fill_percent`, `distance_cm`, `lid_state`, `open_cycles`, `wifi_rssi`, `uptime_s`, `has_custom_anim`, `active_anim_frames`, `active_fps`).
+  - `GET /api/status`: Returns real-time JSON telemetry (`fill_percent`, `distance_cm`, `full_alert`, `lid_state`, `trigger`, `open_cycles`, `wifi_rssi`, `uptime_s`, `anim_custom`, `anim_source`, `anim_frames`, `oled_ui_mode`, and INA219 battery telemetry).
   - `POST /api/oled/upload`: High-speed binary upload endpoint streaming `.wbin` directly into flash and PSRAM with sub-second transfer times.
   - `POST /api/oled/reset`: Erases custom animation partition and restores the default mascot.
   - `POST /api/lid`: Remote actuation command (`{"action":"open"|"close"}`).
@@ -54,7 +54,7 @@ All notable changes to **W.A.S.T.E.** (**W**aste **A**utomation and **S**ensing 
 - **NimBLE Connect Fix**: Clears `s_ble_advertising` on `BLE_GAP_EVENT_CONNECT` so repeat `BOOT` presses always resume BLE advertising reliably.
 
 #### 7. Build Manifests & Deterministic Verification Tooling
-- **ESP-IDF v6.1 Manifests**: Registered `esp_http_server`, `mdns`, `esp_http_client`, `esp_partition`, `esp_crc` in `main/CMakeLists.txt` and `espressif/mdns` in `main/idf_component.yml`.
+- **ESP-IDF v6.1 Manifests**: Registered `esp_http_server`, `mdns`, `esp_http_client`, `esp_partition`, `esp_rom` in `main/CMakeLists.txt` and `espressif/mdns` in `main/idf_component.yml`.
 - **Deterministic Node.js Verification Suite (`tools/`)**:
   - `tools/verify_gap_b.mjs`: 4-tier E2E verification suite testing WGF1 binary layout, CRC32 vectors, corner-case rejection, streaming simulation, and static code compliance.
   - `tools/verify_partitions.mjs`: Validates 4KB sector and 64KB block alignment of `partitions.csv` and ensures non-overlapping layout within 16 MB NOR Flash.

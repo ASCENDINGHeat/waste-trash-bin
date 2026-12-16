@@ -192,7 +192,7 @@ In addition to the 6 base screens above, the **Core 1** compositor supports a **
 | **`OLED_WARN_SENSOR_ECHO_ERR`** | All 5 `HC-SR04` pings timed out (`ECHO` `GPIO 18` lost) | `[!] SENSOR ERROR` | `HC-SR04 echo timeout` / `Check TRIG:5 ECHO:18` | `4.5 s` |
 | **`OLED_WARN_WIFI_FAILOVER`** | Wi-Fi lost after 5 retries $\rightarrow$ switched to BLE `0xFF00` | `[!] WIFI OFFLINE` | `Switched to BLE Mode` / `Buffering in PSRAM` | `3.5 s` |
 | **`OLED_WARN_WIFI_RESET`** | `BOOT` (`GPIO 0`) held $0.8\text{–}3\text{ s}$ (countdown) / $3\text{ s}$ erase / remote `reset_wifi` | `[i] WIFI CLEARED` | `Reset WiFi: X.Xs` countdown or `NVS WiFi cleared` / `BLE Setup Active` | `4.0 s` |
-| **`OLED_WARN_BLE_ACTIVE`** | Short press of `BOOT` (`GPIO 0`) button | `[i] BLE & STATUS` | `BLE: SmartBin-S3-XXXX` / `IP:<sta_ip>` or `Ready to Pair!` | `4.0 s` |
+| **`OLED_WARN_BLE_ACTIVE`** | Short press of `BOOT` (`GPIO 0`) button | `[i] BLE & STATUS` | `BLE:s3_<mac6>` (GAP `smartbin_s3_<mac6>`) / `IP:<sta_ip>` or `Ready to Pair!` | `3.5 s` |
 | **`OLED_WARN_LOW_BATTERY`** | 1S INA219 `SoC <= batt_low_pct` (default `15%`) or `Vbat <= 3.30V` while not charging | `[!] LOW BATTERY` | `Battery: XX% (X.XXV)` / `Please recharge 1S` | `4.0 s` |
 
 > [!NOTE]
