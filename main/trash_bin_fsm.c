@@ -214,7 +214,7 @@ static void execute_lid_cycle(uint8_t requested_hold_s)
     /* 1. Notify Core 1 OLED task (in case battery-saver display timeout is enabled) */
     oled_dancing_cat_notify_activity();
 
-    /* 2. Increment persisted open cycle counter and open SG90 fast (150ms) */
+    /* 2. Increment persisted open cycle counter and open SG90 fast (~350ms for 180 deg) */
     uint32_t open_cycles = app_config_increment_cycles(app_config_get());
     set_latest_lid_state(LID_STATE_OPENING);
     oled_hud_set_lid_state(LID_STATE_OPENING, hold_total_ds, hold_total_ds, true, open_cycles);
@@ -277,7 +277,7 @@ static void execute_lid_cycle(uint8_t requested_hold_s)
     set_latest_lid_state(LID_STATE_CLOSING);
     oled_hud_set_lid_state(LID_STATE_CLOSING, 0, hold_total_ds, false, open_cycles);
 
-    /* 5. Soft-close ramp (500ms) + mechanical settle (400ms) + PWM auto-detach (ledc_stop) */
+    /* 5. Soft-close ramp (~1000ms for 180 deg) + mechanical settle (400ms) + PWM auto-detach (ledc_stop) */
     servo_sg90_close_soft_and_detach(cfg_snap.servo_open_angle, cfg_snap.servo_closed_angle);
 
     /* 6. SG90 returned to normal state -> trigger HC-SR04 5-sample median measurement */

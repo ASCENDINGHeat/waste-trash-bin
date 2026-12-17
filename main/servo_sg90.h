@@ -14,14 +14,16 @@ extern "C" {
 esp_err_t servo_sg90_init(uint8_t initial_closed_angle);
 
 /**
- * @brief Open lid rapidly (~150 ms) to the specified open angle
+ * @brief Open lid rapidly to the specified open angle (transit delay scales
+ *        proportionally with travel angle, ~350 ms for 180 deg).
  */
 esp_err_t servo_sg90_open_fast(uint8_t open_angle);
 
 /**
  * @brief Smoothly ramp servo from current open angle back to normal closed angle
- *        over ~500 ms, wait 400 ms mechanical settle delay, and detach PWM pulses
- *        (ledc_stop) so the servo draws 0 mA idle current and causes no 5V noise.
+ *        at a constant angular rate (~1000 ms for 180 deg, ~500 ms for 90 deg),
+ *        wait 400 ms mechanical settle delay, and detach PWM pulses (ledc_stop)
+ *        so the servo draws 0 mA idle current and causes no 5V noise.
  */
 esp_err_t servo_sg90_close_soft_and_detach(uint8_t from_angle, uint8_t closed_angle);
 

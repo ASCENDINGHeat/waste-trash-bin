@@ -56,7 +56,7 @@ menu "W.A.S.T.E. Configuration (YD-ESP32-23 N16R8)"
         config SMARTBIN_SERVO_OPEN_ANGLE
             int "Servo Open Lid Angle (degrees)"
             range 30 180
-            default 90
+            default 180
 
         config SMARTBIN_SERVO_CLOSED_ANGLE
             int "Servo Normal/Closed Lid Angle (degrees)"
