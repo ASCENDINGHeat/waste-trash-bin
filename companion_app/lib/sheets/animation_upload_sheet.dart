@@ -1,10 +1,20 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../services/waste_connection_service.dart';
 import '../services/wbin_encoder.dart';
+
+WbinAnimation _encodeGifWorker(Map<String, Object> args) {
+  return WbinEncoder.encodeGif(
+    gifBytes: args['gifBytes'] as Uint8List,
+    targetFps: args['targetFps'] as int,
+    stretch: args['stretch'] as bool,
+    invert: args['invert'] as bool,
+    hudOverlay: args['hudOverlay'] as bool,
+  );
+}
 
 /// Custom Painter rendering a 128x64 SSD1306 monochrome bitmap on a Flutter Canvas.
 class OledCanvasPainter extends CustomPainter {
@@ -126,6 +136,38 @@ class _AnimationUploadSheetState extends State<AnimationUploadSheet> {
     }
   }
 
+  void _repackageCurrentAnimation() {
+    final anim = _animation;
+    if (anim == null || anim.frames.isEmpty) return;
+    final repacked = WbinEncoder.packageWbin(
+      frames: anim.frames,
+      targetFps: _targetFps,
+      invert: _invert,
+      hudOverlay: _hudOverlay,
+    );
+    setState(() {
+      _animation = WbinAnimation(
+        frames: anim.frames,
+        targetFps: _targetFps,
+        invert: _invert,
+        hudOverlay: _hudOverlay,
+        wbinBytes: repacked,
+      );
+      _statusMessage =
+          '${anim.numFrames} frames @ $_targetFps FPS (${repacked.length} B, CRC: 0x${_animation!.crc32.toRadixString(16).toUpperCase()})';
+    });
+    if (_isPlaying) {
+      _playbackTimer?.cancel();
+      final interval = Duration(milliseconds: 1000 ~/ _targetFps);
+      _playbackTimer = Timer.periodic(interval, (_) {
+        if (!mounted || _animation == null || _animation!.frames.isEmpty) return;
+        setState(() {
+          _currentFrame = (_currentFrame + 1) % _animation!.frames.length;
+        });
+      });
+    }
+  }
+
   Future<void> _pickGifFile() async {
     try {
       final result = await FilePicker.platform.pickFiles(
@@ -133,6 +175,7 @@ class _AnimationUploadSheetState extends State<AnimationUploadSheet> {
         allowedExtensions: ['gif'],
         withData: true,
       );
+      if (!mounted) return;
 
       if (result == null || result.files.isEmpty) return;
 
@@ -141,7 +184,9 @@ class _AnimationUploadSheetState extends State<AnimationUploadSheet> {
       if (bytes == null && picked.path != null) {
         final f = File(picked.path!);
         if (await f.exists()) {
+          if (!mounted) return;
           bytes = await f.readAsBytes();
+          if (!mounted) return;
         }
       }
 
@@ -153,12 +198,14 @@ class _AnimationUploadSheetState extends State<AnimationUploadSheet> {
       _cachedGifBytes = bytes;
       await _processGif(bytes, picked.name);
     } catch (e) {
+      if (!mounted) return;
       setState(() => _statusMessage = 'File picker error: $e');
     }
   }
 
   Future<void> _processGif(Uint8List gifBytes, String fileName) async {
     _playbackTimer?.cancel();
+    if (!mounted) return;
     setState(() {
       _isConverting = true;
       _isPlaying = false;
@@ -167,13 +214,14 @@ class _AnimationUploadSheetState extends State<AnimationUploadSheet> {
     });
 
     try {
-      final anim = WbinEncoder.encodeGif(
-        gifBytes: gifBytes,
-        targetFps: _targetFps,
-        stretch: _stretch,
-        invert: _invert,
-        hudOverlay: _hudOverlay,
-      );
+      final anim = await compute(_encodeGifWorker, <String, Object>{
+        'gifBytes': gifBytes,
+        'targetFps': _targetFps,
+        'stretch': _stretch,
+        'invert': _invert,
+        'hudOverlay': _hudOverlay,
+      });
+      if (!mounted) return;
 
       setState(() {
         _animation = anim;
@@ -182,6 +230,7 @@ class _AnimationUploadSheetState extends State<AnimationUploadSheet> {
             '$fileName: ${anim.numFrames} frames (${anim.payloadBytes + 16} B, CRC: 0x${anim.crc32.toRadixString(16).toUpperCase()})';
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isConverting = false;
         _statusMessage = 'Conversion failed: $e';
@@ -285,242 +334,278 @@ class _AnimationUploadSheetState extends State<AnimationUploadSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final mode = widget.service.transportMode;
-    final canUpload = _animation != null &&
-        (mode == TransportMode.lan || mode == TransportMode.ble) &&
-        !_isUploading;
+    return ListenableBuilder(
+      listenable: widget.service,
+      builder: (context, _) {
+        final mode = widget.service.transportMode;
+        final canUpload = _animation != null &&
+            (mode == TransportMode.lan || mode == TransportMode.ble) &&
+            !_isUploading;
 
-    final uploadSubtitle = mode == TransportMode.lan
-        ? 'Route: Local LAN (POST /api/oled/upload)'
-        : (mode == TransportMode.ble
-            ? 'Route: BLE GATT Characteristic 0xFF07'
-            : 'Offline: Connect LAN or BLE to upload');
+        final uploadSubtitle = mode == TransportMode.lan
+            ? 'Route: Local LAN (POST /api/oled/upload)'
+            : (mode == TransportMode.ble
+                ? 'Route: BLE GATT Characteristic 0xFF07'
+                : 'Offline: Connect LAN or BLE to upload');
 
-    final currentFrameData = (_animation != null && _animation!.frames.isNotEmpty)
-        ? _animation!.frames[_currentFrame]
-        : null;
+        final currentFrameData =
+            (_animation != null && _animation!.frames.isNotEmpty)
+                ? _animation!.frames[_currentFrame]
+                : null;
 
-    return SingleChildScrollView(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
-        left: 16,
-        right: 16,
-        top: 20,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Header Bar
-          Row(
+        return SingleChildScrollView(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+            left: 16,
+            right: 16,
+            top: 20,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Icon(Icons.movie_filter_outlined, color: Colors.tealAccent),
-              const SizedBox(width: 10),
-              const Expanded(
-                child: Text(
-                  'Custom OLED Animation (.wbin)',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-              ),
-              IconButton(
-                icon: const Icon(Icons.close),
-                onPressed: () => Navigator.of(context).pop(),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(
-            _statusMessage,
-            style: const TextStyle(fontSize: 12, color: Colors.white70),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          const SizedBox(height: 12),
-
-          // Virtual OLED Display Bezel
-          Center(
-            child: Container(
-              width: 256,
-              height: 128,
-              decoration: BoxDecoration(
-                color: const Color(0xFF070B0E),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: Colors.tealAccent.withOpacity(0.6),
-                  width: 2.0,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.tealAccent.withOpacity(0.18),
-                    blurRadius: 16,
-                    spreadRadius: 2,
+              // Header Bar
+              Row(
+                children: [
+                  const Icon(Icons.movie_filter_outlined,
+                      color: Colors.tealAccent),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text(
+                      'Custom OLED Animation (.wbin)',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.of(context).pop(),
                   ),
                 ],
               ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: currentFrameData != null
-                    ? CustomPaint(
-                        painter: OledCanvasPainter(
-                          ssd1306Bytes: currentFrameData.ssd1306Bytes,
-                          invert: _invert,
-                        ),
-                      )
-                    : const Center(
-                        child: Text(
-                          '128 x 64 OLED\nNo Animation Loaded',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: Colors.white30,
-                            fontSize: 12,
-                            fontFamily: 'monospace',
-                          ),
-                        ),
-                      ),
+              const SizedBox(height: 6),
+              Text(
+                _statusMessage,
+                style: const TextStyle(fontSize: 12, color: Colors.white70),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
               ),
-            ),
-          ),
-          const SizedBox(height: 8),
+              const SizedBox(height: 12),
 
-          // Playback & Frame Scrubber
-          if (_animation != null && _animation!.frames.isNotEmpty) ...[
-            Row(
-              children: [
-                IconButton(
-                  icon: Icon(_isPlaying ? Icons.pause : Icons.play_arrow),
-                  color: Colors.tealAccent,
-                  onPressed: _togglePlayback,
-                ),
-                Expanded(
-                  child: Slider(
-                    key: const Key('frame_scrub_slider'),
-                    min: 0,
-                    max: (_animation!.numFrames - 1).toDouble(),
-                    value: _currentFrame.toDouble().clamp(
-                          0.0,
-                          (_animation!.numFrames - 1).toDouble(),
-                        ),
-                    onChanged: (v) {
-                      setState(() {
-                        _currentFrame = v.toInt();
-                        if (_isPlaying) {
-                          _isPlaying = false;
-                          _playbackTimer?.cancel();
-                        }
-                      });
-                    },
+              // Virtual OLED Display Bezel
+              Center(
+                child: Container(
+                  width: 256,
+                  height: 128,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF070B0E),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: Colors.tealAccent.withValues(alpha: 0.6),
+                      width: 2.0,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.tealAccent.withValues(alpha: 0.18),
+                        blurRadius: 16,
+                        spreadRadius: 2,
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: currentFrameData != null
+                        ? CustomPaint(
+                            painter: OledCanvasPainter(
+                              ssd1306Bytes: currentFrameData.ssd1306Bytes,
+                              invert: _invert,
+                            ),
+                          )
+                        : const Center(
+                            child: Text(
+                              '128 x 64 OLED\nNo Animation Loaded',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: Colors.white30,
+                                fontSize: 12,
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ),
                   ),
                 ),
-                Text(
-                  '${_currentFrame + 1} / ${_animation!.numFrames}',
-                  style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+              ),
+              const SizedBox(height: 8),
+
+              // Playback & Frame Scrubber
+              if (_animation != null && _animation!.frames.isNotEmpty) ...[
+                Row(
+                  children: [
+                    IconButton(
+                      icon: Icon(_isPlaying ? Icons.pause : Icons.play_arrow),
+                      color: Colors.tealAccent,
+                      onPressed: _togglePlayback,
+                    ),
+                    Expanded(
+                      child: Slider(
+                        key: const Key('frame_scrub_slider'),
+                        min: 0,
+                        max: (_animation!.numFrames - 1).toDouble(),
+                        value: _currentFrame.toDouble().clamp(
+                              0.0,
+                              (_animation!.numFrames - 1).toDouble(),
+                            ),
+                        onChanged: (v) {
+                          setState(() {
+                            _currentFrame = v.toInt();
+                            if (_isPlaying) {
+                              _isPlaying = false;
+                              _playbackTimer?.cancel();
+                            }
+                          });
+                        },
+                      ),
+                    ),
+                    Text(
+                      '${_currentFrame + 1} / ${_animation!.numFrames}',
+                      style: const TextStyle(
+                          fontSize: 12, fontFamily: 'monospace'),
+                    ),
+                  ],
                 ),
               ],
-            ),
-          ],
 
-          // Controls & Options Row
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            alignment: WrapAlignment.center,
-            children: [
-              FilterChip(
-                label: const Text('Invert B/W'),
-                selected: _invert,
-                onSelected: (val) {
-                  setState(() => _invert = val);
-                  if (_cachedGifBytes != null) {
-                    _processGif(_cachedGifBytes!, 'Re-dithered');
-                  }
-                },
+              // Target FPS Slider
+              Row(
+                children: [
+                  const Text('Target FPS:', style: TextStyle(fontSize: 12)),
+                  Expanded(
+                    child: Slider(
+                      min: WbinEncoder.minFps.toDouble(),
+                      max: WbinEncoder.maxFps.toDouble(),
+                      divisions: WbinEncoder.maxFps - WbinEncoder.minFps,
+                      value: _targetFps.toDouble(),
+                      label: '$_targetFps FPS',
+                      onChanged: (v) {
+                        setState(() => _targetFps = v.round());
+                        _repackageCurrentAnimation();
+                      },
+                    ),
+                  ),
+                  Text(
+                    '$_targetFps',
+                    style:
+                        const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+                  ),
+                ],
               ),
-              FilterChip(
-                label: const Text('Stretch 128x64'),
-                selected: _stretch,
-                onSelected: (val) {
-                  setState(() => _stretch = val);
-                  if (_cachedGifBytes != null) {
-                    _processGif(_cachedGifBytes!, 'Re-dithered');
-                  }
-                },
-              ),
-              FilterChip(
-                label: const Text('HUD Overlay'),
-                selected: _hudOverlay,
-                onSelected: (val) => setState(() => _hudOverlay = val),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
 
-          // File Selection Row
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  icon: const Icon(Icons.file_open_outlined),
-                  label: const Text('Pick GIF File'),
-                  onPressed: _isConverting ? null : _pickGifFile,
+              // Controls & Options Row
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilterChip(
+                    label: const Text('Invert B/W'),
+                    selected: _invert,
+                    onSelected: (val) {
+                      setState(() => _invert = val);
+                      _repackageCurrentAnimation();
+                    },
+                  ),
+                  FilterChip(
+                    label: const Text('Stretch 128x64'),
+                    selected: _stretch,
+                    onSelected: (val) {
+                      setState(() => _stretch = val);
+                      if (_cachedGifBytes != null) {
+                        _processGif(_cachedGifBytes!, 'Re-dithered');
+                      }
+                    },
+                  ),
+                  FilterChip(
+                    label: const Text('HUD Overlay'),
+                    selected: _hudOverlay,
+                    onSelected: (val) {
+                      setState(() => _hudOverlay = val);
+                      _repackageCurrentAnimation();
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+
+              // File Selection Row
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.file_open_outlined),
+                      label: const Text('Pick GIF File'),
+                      onPressed: _isConverting ? null : _pickGifFile,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.auto_awesome),
+                    label: const Text('Demo Pattern'),
+                    onPressed: _isConverting ? null : _loadDemoAnimation,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+
+              // Upload Progress Bar
+              if (_isUploading) ...[
+                LinearProgressIndicator(value: _uploadProgress),
+                const SizedBox(height: 6),
+                Text(
+                  'Uploading: ${(_uploadProgress * 100).toInt()}%',
+                  textAlign: TextAlign.center,
+                  style:
+                      const TextStyle(fontSize: 12, color: Colors.tealAccent),
+                ),
+                const SizedBox(height: 10),
+              ],
+
+              // Action Buttons: Upload & Reset
+              FilledButton.icon(
+                key: const Key('upload_anim_button'),
+                icon: const Icon(Icons.cloud_upload_outlined),
+                label: Text(
+                  _animation == null
+                      ? 'Select GIF to Upload'
+                      : 'Upload Animation (${_animation!.numFrames} frames)',
+                ),
+                onPressed: canUpload ? _handleUpload : null,
+              ),
+              const SizedBox(height: 4),
+              Center(
+                child: Text(
+                  uploadSubtitle,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: canUpload ? Colors.tealAccent : Colors.white38,
+                  ),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(height: 8),
+
               OutlinedButton.icon(
-                icon: const Icon(Icons.auto_awesome),
-                label: const Text('Demo Pattern'),
-                onPressed: _isConverting ? null : _loadDemoAnimation,
+                key: const Key('reset_anim_button'),
+                icon: const Icon(Icons.restore),
+                label: const Text('Reset to Mascot (Hololive Risu Cat)'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: Colors.orangeAccent,
+                  side: const BorderSide(color: Colors.orangeAccent),
+                ),
+                onPressed: _isUploading ? null : _handleReset,
               ),
             ],
           ),
-          const SizedBox(height: 12),
-
-          // Upload Progress Bar
-          if (_isUploading) ...[
-            LinearProgressIndicator(value: _uploadProgress),
-            const SizedBox(height: 6),
-            Text(
-              'Uploading: ${(_uploadProgress * 100).toInt()}%',
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 12, color: Colors.tealAccent),
-            ),
-            const SizedBox(height: 10),
-          ],
-
-          // Action Buttons: Upload & Reset
-          FilledButton.icon(
-            key: const Key('upload_anim_button'),
-            icon: const Icon(Icons.cloud_upload_outlined),
-            label: Text(
-              _animation == null
-                  ? 'Select GIF to Upload'
-                  : 'Upload Animation (${_animation!.numFrames} frames)',
-            ),
-            onPressed: canUpload ? _handleUpload : null,
-          ),
-          const SizedBox(height: 4),
-          Center(
-            child: Text(
-              uploadSubtitle,
-              style: TextStyle(
-                fontSize: 11,
-                color: canUpload ? Colors.tealAccent : Colors.white38,
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-
-          OutlinedButton.icon(
-            key: const Key('reset_anim_button'),
-            icon: const Icon(Icons.restore),
-            label: const Text('Reset to Mascot (Hololive Risu Cat)'),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: Colors.orangeAccent,
-              side: const BorderSide(color: Colors.orangeAccent),
-            ),
-            onPressed: _isUploading ? null : _handleReset,
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

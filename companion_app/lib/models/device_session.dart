@@ -25,6 +25,7 @@ class WasteDeviceSession {
   String lanDeviceIp;
   bool lanConnected;
   bool lanConnecting;
+  bool lanPollingInFlight;
   Timer? lanPollTimer;
 
   // Priority 2: MQTT node presence (over shared broker)
@@ -43,8 +44,9 @@ class WasteDeviceSession {
   StreamSubscription<List<int>>? bleTelemSub;
   StreamSubscription<BluetoothConnectionState>? bleConnSub;
 
-  // Routing & Telemetry
+  // Routing, Config & Telemetry
   TransportPreference preferredTransport;
+  WasteBinConfig binConfig;
   WasteTelemetry? latestTelemetry;
   final List<WasteTelemetry> history;
 
@@ -56,9 +58,11 @@ class WasteDeviceSession {
     this.lanDeviceIp = '',
     this.lanConnected = false,
     this.lanConnecting = false,
+    this.lanPollingInFlight = false,
     this.nodeOnlineLwt = false,
     this.bleConnected = false,
     this.preferredTransport = TransportPreference.auto,
+    this.binConfig = const WasteBinConfig(),
     this.latestTelemetry,
     List<WasteTelemetry>? history,
   }) : history = history ?? [];
@@ -113,6 +117,53 @@ class WasteDeviceSession {
     history.add(t);
     if (history.length > maxHistoryEntries) {
       history.removeRange(0, history.length - maxHistoryEntries);
+    }
+  }
+
+  void mergeHistoryFrom(WasteDeviceSession other) {
+    if (other.history.isEmpty) return;
+    history.addAll(other.history);
+    history.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    if (history.length > maxHistoryEntries) {
+      history.removeRange(0, history.length - maxHistoryEntries);
+    }
+    if (history.isNotEmpty) {
+      latestTelemetry = history.last;
+    }
+    other.history.clear();
+  }
+
+  /// Transfers active BLE handles from [other] if this session has none;
+  /// otherwise closes [other]'s BLE resources so nothing leaks.
+  void transferOrCloseBleFrom(WasteDeviceSession other) {
+    if (bleDevice == null && other.bleDevice != null) {
+      bleDevice = other.bleDevice;
+      bleConnected = other.bleConnected;
+      chrSsid = other.chrSsid;
+      chrPass = other.chrPass;
+      chrMqtt = other.chrMqtt;
+      chrApply = other.chrApply;
+      chrTelem = other.chrTelem;
+      chrCmd = other.chrCmd;
+      chrUpload = other.chrUpload;
+      bleTelemSub = other.bleTelemSub;
+      bleConnSub = other.bleConnSub;
+
+      other.bleDevice = null;
+      other.bleConnected = false;
+      other.chrSsid = null;
+      other.chrPass = null;
+      other.chrMqtt = null;
+      other.chrApply = null;
+      other.chrTelem = null;
+      other.chrCmd = null;
+      other.chrUpload = null;
+      other.bleTelemSub = null;
+      other.bleConnSub = null;
+    } else if (other.bleDevice != null ||
+        other.bleTelemSub != null ||
+        other.bleConnSub != null) {
+      unawaited(other.closeBleResources());
     }
   }
 

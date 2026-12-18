@@ -20,8 +20,8 @@ subprojects {
 // wastePluginCompileSdkAlign
 subprojects {
     if (project.name != "app") {
-        project.afterEvaluate {
-            val androidExt = project.extensions.findByName("android")
+        val alignPluginCompileSdk: (Project) -> Unit = { p ->
+            val androidExt = p.extensions.findByName("android")
             if (androidExt != null) {
                 val getSdk = androidExt.javaClass.methods.firstOrNull {
                     it.name == "getCompileSdk" && it.parameterCount == 0
@@ -37,6 +37,11 @@ subprojects {
                     setSdk?.invoke(androidExt, 36)
                 }
             }
+        }
+        if (project.state.executed) {
+            alignPluginCompileSdk(project)
+        } else {
+            project.afterEvaluate { alignPluginCompileSdk(this) }
         }
     }
 }

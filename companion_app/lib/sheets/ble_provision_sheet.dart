@@ -32,7 +32,7 @@ class _BleProvisionSheetState extends State<BleProvisionSheet> {
     _lanHostCtrl.text = widget.service.lanHost;
     _lanPortCtrl.text = widget.service.lanPort.toString();
     _mqttCtrl.text = widget.service.mqttBrokerUri;
-    _deviceIdCtrl.text = widget.service.activeDeviceId;
+    _deviceIdCtrl.text = widget.service.mqttDeviceFilter;
     if (widget.service.isBleConnected) {
       _loadCurrentBleConfig();
     }
@@ -71,6 +71,7 @@ class _BleProvisionSheetState extends State<BleProvisionSheet> {
       Permission.bluetoothConnect,
       Permission.locationWhenInUse,
     ].request();
+    if (!mounted) return;
 
     setState(() {
       _scanResults = [];
@@ -78,6 +79,7 @@ class _BleProvisionSheetState extends State<BleProvisionSheet> {
     });
 
     await _scanSub?.cancel();
+    if (!mounted) return;
     _scanSub = FlutterBluePlus.scanResults.listen((results) {
       if (!mounted) return;
       setState(() {
@@ -104,11 +106,11 @@ class _BleProvisionSheetState extends State<BleProvisionSheet> {
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: connected
-            ? activeColor.withOpacity(0.15)
-            : Colors.white.withOpacity(0.05),
+            ? activeColor.withValues(alpha: 0.15)
+            : Colors.white.withValues(alpha: 0.05),
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
-          color: connected ? activeColor.withOpacity(0.6) : Colors.white12,
+          color: connected ? activeColor.withValues(alpha: 0.6) : Colors.white12,
         ),
       ),
       child: Row(
@@ -479,7 +481,7 @@ class _BleProvisionSheetState extends State<BleProvisionSheet> {
                     final isSmartBin = name.toLowerCase().contains('smartbin');
                     return Card(
                       color: isSmartBin
-                          ? Colors.teal.withOpacity(0.18)
+                          ? Colors.teal.withValues(alpha: 0.18)
                           : Colors.white10,
                       child: ListTile(
                         leading: Icon(

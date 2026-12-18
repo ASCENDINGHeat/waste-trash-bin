@@ -2,18 +2,22 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:image/image.dart' as img;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:waste_companion/main.dart';
 import 'package:waste_companion/models/telemetry.dart';
-import 'package:waste_companion/sheets/animation_upload_sheet.dart';
 import 'package:waste_companion/services/waste_connection_service.dart';
 import 'package:waste_companion/services/wbin_encoder.dart';
+import 'package:waste_companion/sheets/animation_upload_sheet.dart';
 
 void main() {
-  group('WasteTelemetry Model & Protocol Tests', () {
-    test('Parses valid ESP32-S3 cJSON telemetry payload and round-trips toJson', () {
+  group('WasteTelemetry Model & Battery Parity Tests', () {
+    test('Parses valid ESP32-S3 cJSON telemetry payload with battery fields and round-trips toJson',
+        () {
       const raw =
-          '{"device_id":"smartbin_s3_a1b2c3","trigger":"lid_close","fill_percent":75,"distance_cm":15.0,"full_alert":false,"lid_state":"closed","open_cycles":42,"wifi_rssi":-58,"uptime_s":3600}';
+          '{"device_id":"smartbin_s3_a1b2c3","trigger":"lid_close","fill_percent":75,"distance_cm":15.0,"full_alert":false,"lid_state":"closed","open_cycles":42,"wifi_rssi":-58,"uptime_s":3600,"battery_present":true,"battery_pct":79,"battery_v":3.99,"battery_ma":-320.5,"battery_charging":true,"battery_low":false}';
       final parsed = WasteTelemetry.tryParse(raw);
       expect(parsed, isNotNull);
       expect(parsed!.deviceId, 'smartbin_s3_a1b2c3');
@@ -25,15 +29,37 @@ void main() {
       expect(parsed.openCycles, 42);
       expect(parsed.wifiRssi, -58);
       expect(parsed.uptimeS, 3600);
+      expect(parsed.batteryPresent, isTrue);
+      expect(parsed.batteryPct, 79);
+      expect(parsed.batteryV, 3.99);
+      expect(parsed.batteryMa, -320.5);
+      expect(parsed.batteryCharging, isTrue);
+      expect(parsed.batteryLow, isFalse);
 
       final roundTrip = WasteTelemetry.tryParse(jsonEncode(parsed.toJson()));
       expect(roundTrip, isNotNull);
       expect(roundTrip!.deviceId, 'smartbin_s3_a1b2c3');
       expect(roundTrip.fillPercent, 75);
       expect(roundTrip.openCycles, 42);
+      expect(roundTrip.batteryPresent, isTrue);
+      expect(roundTrip.batteryPct, 79);
+      expect(roundTrip.batteryCharging, isTrue);
     });
 
-    test('Ignores initial BLE booting placeholder and malformed JSON gracefully', () {
+    test('Parses low-battery telemetry state and empty deviceId fallback', () {
+      const raw =
+          '{"fill_percent":20,"distance_cm":26.0,"battery_present":true,"battery_pct":11,"battery_v":3.42,"battery_ma":65.0,"battery_charging":false,"battery_low":true}';
+      final parsed = WasteTelemetry.tryParse(raw);
+      expect(parsed, isNotNull);
+      expect(parsed!.deviceId, isEmpty);
+      expect(parsed.batteryPresent, isTrue);
+      expect(parsed.batteryPct, 11);
+      expect(parsed.batteryLow, isTrue);
+      expect(parsed.batteryCharging, isFalse);
+    });
+
+    test('Ignores initial BLE booting placeholder and malformed JSON gracefully',
+        () {
       expect(WasteTelemetry.tryParse('{"status":"booting"}'), isNull);
       expect(WasteTelemetry.tryParse('{"alert":"bin_full"}'), isNull);
       expect(WasteTelemetry.tryParse('not_valid_json'), isNull);
@@ -41,8 +67,10 @@ void main() {
     });
 
     test('Clamps out-of-range fill_percent values to [0, 100]', () {
-      final low = WasteTelemetry.tryParse('{"fill_percent":-20,"distance_cm":35.0}');
-      final high = WasteTelemetry.tryParse('{"fill_percent":135,"distance_cm":5.0}');
+      final low =
+          WasteTelemetry.tryParse('{"fill_percent":-20,"distance_cm":35.0}');
+      final high =
+          WasteTelemetry.tryParse('{"fill_percent":135,"distance_cm":5.0}');
       expect(low, isNotNull);
       expect(high, isNotNull);
       expect(low!.fillPercent, 0);
@@ -50,14 +78,17 @@ void main() {
     });
   });
 
-  group('WasteBinConfig Command Serialization Tests', () {
-    test('toCommandJson matches firmware handle_mqtt_cmd_payload schema', () {
+  group('WasteBinConfig Command Serialization & Status Parsing Tests', () {
+    test('toCommandJson matches firmware configure schema', () {
       const cfg = WasteBinConfig(
         fullCm: 10.0,
         emptyCm: 30.0,
         periodicIntervalS: 900,
         oledSleepTimeoutS: 30,
         oledUiMode: 'split_dashboard',
+        holdOpenS: 5,
+        battCapacityMah: 3000,
+        battLowPct: 20,
       );
       final cmd = cfg.toCommandJson();
       expect(cmd['cmd'], 'configure');
@@ -66,11 +97,37 @@ void main() {
       expect(cmd['periodic_interval_s'], 900);
       expect(cmd['oled_sleep_timeout_s'], 30);
       expect(cmd['oled_ui_mode'], 'split_dashboard');
+      expect(cmd['hold_open_s'], 5);
+      expect(cmd['batt_capacity_mah'], 3000);
+      expect(cmd['batt_low_pct'], 20);
+    });
+
+    test('fromStatusJson parses firmware GET /api/status config fields', () {
+      final cfg = WasteBinConfig.fromStatusJson({
+        'full_cm': 5.0,
+        'empty_cm': 15.0,
+        'periodic_interval_s': 600,
+        'oled_sleep_timeout_s': 45,
+        'oled_ui_mode': 2,
+        'hold_open_s': 4,
+        'batt_capacity_mah': 2400,
+        'batt_low_pct': 15,
+      });
+      expect(cfg.fullCm, 5.0);
+      expect(cfg.emptyCm, 15.0);
+      expect(cfg.periodicIntervalS, 600);
+      expect(cfg.oledSleepTimeoutS, 45);
+      expect(cfg.oledUiMode, 'mascot_only');
+      expect(cfg.holdOpenS, 4);
+      expect(cfg.battCapacityMah, 2400);
+      expect(cfg.battLowPct, 15);
     });
   });
 
-  group('WasteConnectionService Local History & State Tests', () {
-    test('Loads persisted telemetry history from SharedPreferences and clears cleanly', () async {
+  group('WasteConnectionService Local History, Migration & Dispose Tests', () {
+    test(
+        'Migrates V1 history inferring deviceId when waste_device_id is empty and clears cleanly',
+        () async {
       final sampleEvents = [
         jsonEncode({
           'device_id': 'smartbin_s3_ff0011',
@@ -111,63 +168,141 @@ void main() {
       expect(service.latestTelemetry!.fillPercent, 96);
       expect(service.latestTelemetry!.fullAlert, isTrue);
       expect(service.activeDeviceId, 'smartbin_s3_ff0011');
+      expect(service.getDevice('smartbin_s3_ff0011'), isNotNull);
       expect(service.mqttBrokerUri, 'mqtt://mqtt.flespi.io:1883');
 
       await service.clearHistory();
       expect(service.history, isEmpty);
+      service.dispose();
+    });
+
+    test('dispose() guards subsequent notifyListeners() safely', () {
+      final service = WasteConnectionService();
+      service.dispose();
+      expect(() => service.notifyListeners(), returnsNormally);
     });
   });
 
-  group('Dashboard UI & Modal Widget Tests', () {
-    testWidgets('Renders W.A.S.T.E. dashboard, full-bin alert banner, and calibration sheet',
-        (WidgetTester tester) async {
-      SharedPreferences.setMockInitialValues({
-        'waste_telemetry_history_v1': [
-          jsonEncode({
-            'device_id': 'smartbin_s3_test01',
-            'trigger': 'lid_close',
-            'fill_percent': 98,
-            'distance_cm': 10.4,
-            'full_alert': true,
-            'lid_state': 'closed',
-            'open_cycles': 77,
-            'wifi_rssi': -55,
-            'uptime_s': 7200,
-            'timestamp_ms': 1700000000000,
-          }),
-        ],
+  group('Mocked HTTP Client LAN REST Tests', () {
+    test('connectLan, openLid, closeLid, triggerMeasureNow, and updateBinConfig hit expected endpoints',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final requests = <String>[];
+      final bodies = <String, Map<String, dynamic>>{};
+
+      final mockClient = MockClient((req) async {
+        final key = '${req.method} ${req.url.path}';
+        requests.add(key);
+        if (req.body.isNotEmpty) {
+          bodies[key] = jsonDecode(req.body) as Map<String, dynamic>;
+        }
+        if (req.url.path == '/api/status') {
+          return http.Response(
+            jsonEncode({
+              'device_id': 'smartbin_s3_869d94',
+              'trigger': 'boot',
+              'fill_percent': 44,
+              'distance_cm': 10.6,
+              'full_alert': false,
+              'lid_state': 'closed',
+              'open_cycles': 167,
+              'wifi_rssi': -30,
+              'uptime_s': 120,
+              'battery_present': true,
+              'battery_pct': 79,
+              'battery_v': 3.99,
+              'battery_ma': 44.2,
+              'battery_charging': false,
+              'battery_low': false,
+              'full_cm': 5.0,
+              'empty_cm': 15.0,
+              'hold_open_s': 3,
+              'batt_capacity_mah': 2400,
+              'batt_low_pct': 15,
+            }),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'ok': true}), 200);
       });
 
-      final service = WasteConnectionService();
-      await service.init();
+      final service = WasteConnectionService(httpClient: mockClient);
+      final connected = await service.connectLan(host: '192.168.1.50', port: 80);
+      expect(connected, isTrue);
+      expect(service.activeDeviceId, 'smartbin_s3_869d94');
+      expect(service.latestTelemetry?.fillPercent, 44);
+      expect(service.latestTelemetry?.batteryPresent, isTrue);
+      expect(service.latestTelemetry?.batteryPct, 79);
+      expect(service.binConfig.fullCm, 5.0);
+      expect(service.binConfig.emptyCm, 15.0);
 
-      await tester.pumpWidget(WasteCompanionApp(service: service));
-      await tester.pumpAndSettle();
+      expect(await service.openLid(holdSeconds: 4), isTrue);
+      expect(bodies['POST /api/lid']?['action'], 'open');
+      expect(bodies['POST /api/lid']?['hold_s'], 4);
 
-      // Verify branding, fill percentage, and Full-Bin Alert banner
-      expect(find.text('W.A.S.T.E.'), findsOneWidget);
-      expect(find.text('98%'), findsOneWidget);
-      expect(find.textContaining('BIN FULL ALERT'), findsOneWidget);
-      expect(find.text('Open Lid (5s)'), findsOneWidget);
-      expect(find.text('Measure Now'), findsOneWidget);
+      expect(await service.closeLid(), isTrue);
+      expect(bodies['POST /api/lid']?['action'], 'close');
 
-      // Open Calibration modal bottom sheet
-      await tester.tap(find.byIcon(Icons.tune));
-      await tester.pumpAndSettle();
-      expect(find.text('Sensor & Power Calibration'), findsOneWidget);
-      expect(find.text('HUD+Cat'), findsOneWidget);
-      expect(find.text('Apply Configuration to W.A.S.T.E. Node'), findsOneWidget);
+      expect(await service.triggerMeasureNow(), isTrue);
+      expect(requests, contains('POST /api/measure'));
+
+      expect(
+        await service.updateBinConfig(
+          const WasteBinConfig(fullCm: 6.0, emptyCm: 20.0, holdOpenS: 5),
+        ),
+        isTrue,
+      );
+      expect(bodies['POST /api/config']?['full_cm'], 6.0);
+      expect(bodies['POST /api/config']?['hold_open_s'], 5);
+      expect(service.binConfig.fullCm, 6.0);
+
+      service.dispose();
     });
   });
 
   group('.wbin (WGF1) Container & IEEE 802.3 CRC32 Tests', () {
-    test('Computes exact IEEE 802.3 CRC32 for standard test vectors (ASCII "123456789")', () {
+    test(
+        'Computes exact IEEE 802.3 CRC32 for standard test vectors (ASCII "123456789")',
+        () {
       final asciiBytes = utf8.encode('123456789');
       final crc = Crc32Ieee.compute(asciiBytes);
       expect(crc, 0xCBF43926);
     });
 
-    test('Packages valid 16-byte WGF1 container header with correct field encodings', () {
+    test('encodeGif dithers GIF and sets WBIN_FLAG_INVERT without double-inverting pixels',
+        () {
+      final whiteFrame = img.Image(width: 8, height: 8);
+      img.fill(whiteFrame, color: img.ColorRgb8(255, 255, 255));
+      final gifBytes = Uint8List.fromList(img.encodeGif(whiteFrame));
+
+      final normal = WbinEncoder.encodeGif(
+        gifBytes: gifBytes,
+        targetFps: 15,
+        stretch: true,
+        invert: false,
+      );
+      final inverted = WbinEncoder.encodeGif(
+        gifBytes: gifBytes,
+        targetFps: 15,
+        stretch: true,
+        invert: true,
+      );
+
+      // Pixels remain identical (non-inverted); only WBIN_FLAG_INVERT differs
+      expect(normal.frames.first.ssd1306Bytes,
+          equals(inverted.frames.first.ssd1306Bytes));
+      expect(normal.frames.first.ssd1306Bytes.every((b) => b == 0xFF), isTrue);
+
+      final normalHdr = WbinEncoder.parseHeader(normal.wbinBytes);
+      final invHdr = WbinEncoder.parseHeader(inverted.wbinBytes);
+      expect(normalHdr.isInverted, isFalse);
+      expect(invHdr.isInverted, isTrue);
+      expect(WbinEncoder.verifyCrc32(inverted.wbinBytes), isTrue);
+    });
+
+    test(
+        'Packages valid 16-byte WGF1 container header with correct field encodings',
+        () {
       final frame1 = Uint8List(1024);
       final frame2 = Uint8List(1024);
       frame1[0] = 0xAA;
@@ -181,29 +316,20 @@ void main() {
       );
 
       expect(packed.length, 16 + 2048);
-
-      // Verify Header Layout
-      // Offset 0..3: "WGF1"
       expect(packed[0], 0x57); // 'W'
       expect(packed[1], 0x47); // 'G'
       expect(packed[2], 0x46); // 'F'
       expect(packed[3], 0x31); // '1'
 
       final bd = ByteData.sublistView(packed);
-      // Offset 4..5: num_frames = 2 (little-endian)
       expect(bd.getUint16(4, Endian.little), 2);
-      // Offset 6: target_fps = 20
       expect(packed[6], 20);
-      // Offset 7: flags = bit 0 (invert=1), bit 1 (hud_overlay=0) -> 0x01
       expect(packed[7], 0x01);
-      // Offset 8..11: payload_bytes = 2048
       expect(bd.getUint32(8, Endian.little), 2048);
 
-      // Offset 12..15: IEEE 802.3 CRC32 over the 2048 payload bytes
       final expectedCrc = Crc32Ieee.compute(packed.sublist(16));
       expect(bd.getUint32(12, Endian.little), expectedCrc);
 
-      // Verify parsing and validation
       final header = WbinEncoder.parseHeader(packed);
       expect(header.magic, 'WGF1');
       expect(header.numFrames, 2);
@@ -216,10 +342,6 @@ void main() {
     });
 
     test('Maps SSD1306 vertical page addressing bit positions accurately', () {
-      // Test pixel (x = 10, y = 17):
-      // Page = 17 ~/ 8 = 2
-      // Bit = 17 % 8 = 1
-      // Byte offset = Page * 128 + x = 2 * 128 + 10 = 266
       final frameBuf = Uint8List(1024);
       frameBuf[2 * 128 + 10] = (1 << 1); // Row 17, Col 10
 
@@ -227,37 +349,47 @@ void main() {
       expect(frame.ssd1306Bytes.length, 1024);
       expect(frame.previewRgba.length, 128 * 64 * 4);
 
-      // Pixel (10, 17) in RGBA preview should be white (255, 255, 255, 255)
       const pIdx = (17 * 128 + 10) * 4;
-      expect(frame.previewRgba[pIdx], 0xFF);     // R
-      expect(frame.previewRgba[pIdx + 1], 0xFF); // G
-      expect(frame.previewRgba[pIdx + 2], 0xFF); // B
-      expect(frame.previewRgba[pIdx + 3], 0xFF); // A
+      expect(frame.previewRgba[pIdx], 0xFF);
+      expect(frame.previewRgba[pIdx + 1], 0xFF);
+      expect(frame.previewRgba[pIdx + 2], 0xFF);
+      expect(frame.previewRgba[pIdx + 3], 0xFF);
 
-      // Pixel (10, 16) should be off (0, 0, 0, 255)
       const offIdx = (16 * 128 + 10) * 4;
       expect(frame.previewRgba[offIdx], 0x00);
       expect(frame.previewRgba[offIdx + 1], 0x00);
     });
 
-    test('Enforces bounds and rejects zero frames, oversized frame counts, and bad magic', () {
-      // 0 frames
+    test(
+        'Enforces bounds and rejects zero frames, oversized frame counts, bad FPS, trailing bytes, and bad magic',
+        () {
       expect(
         () => WbinEncoder.packageRawFrames(rawFrames: []),
         throwsArgumentError,
       );
 
-      // > 512 frames
       final tooManyFrames = List.generate(513, (_) => Uint8List(1024));
       expect(
         () => WbinEncoder.packageRawFrames(rawFrames: tooManyFrames),
         throwsArgumentError,
       );
 
-      // Corrupt magic
       final badMagic = Uint8List(16 + 1024);
       badMagic.setRange(0, 4, utf8.encode('BAD!'));
       expect(() => WbinEncoder.parseHeader(badMagic), throwsFormatException);
+
+      // Invalid targetFps (0 < 5)
+      final valid = WbinEncoder.packageRawFrames(
+        rawFrames: [Uint8List(1024)],
+        targetFps: 15,
+      );
+      final badFps = Uint8List.fromList(valid);
+      badFps[6] = 2;
+      expect(() => WbinEncoder.parseHeader(badFps), throwsFormatException);
+
+      // Trailing extra bytes
+      final trailing = Uint8List(valid.length + 4)..setAll(0, valid);
+      expect(() => WbinEncoder.parseHeader(trailing), throwsFormatException);
     });
 
     test('Detects corrupt CRC32 and payload length mismatches', () {
@@ -267,12 +399,10 @@ void main() {
       );
       expect(WbinEncoder.verifyCrc32(valid), isTrue);
 
-      // Flip single payload bit
       final corrupted = Uint8List.fromList(valid);
       corrupted[20] ^= 0x01;
       expect(WbinEncoder.verifyCrc32(corrupted), isFalse);
 
-      // Truncated payload
       final truncated = valid.sublist(0, valid.length - 100);
       expect(() => WbinEncoder.parseHeader(truncated), throwsFormatException);
     });
@@ -293,7 +423,8 @@ void main() {
   });
 
   group('Tri-Mode Transport Router & Priority Fallback Tests', () {
-    test('Resolves Priority 1 (LAN) when LAN, MQTT, and BLE are all active', () {
+    test('Resolves Priority 1 (LAN) when LAN, MQTT, and BLE are all active',
+        () {
       final service = WasteConnectionService();
       service.setMockTransports(
         lan: true,
@@ -305,47 +436,44 @@ void main() {
       expect(service.transportMode, TransportMode.lan);
       expect(service.isLanConnected, isTrue);
       expect(service.isNodeOnline, isTrue);
+      service.dispose();
     });
 
     test('Falls back to Priority 2 (MQTT) when LAN is disconnected', () {
       final service = WasteConnectionService();
-      service.setMockTransports(
-        lan: false,
-        mqtt: true,
-        ble: true,
-      );
+      service.setMockTransports(lan: false, mqtt: true, ble: true);
 
       expect(service.transportMode, TransportMode.mqtt);
       expect(service.isMqttConnected, isTrue);
       expect(service.isNodeOnline, isTrue);
+      service.dispose();
     });
 
-    test('Falls back to Priority 3 (BLE) when LAN and MQTT are disconnected', () {
+    test('Falls back to Priority 3 (BLE) when LAN and MQTT are disconnected',
+        () {
       final service = WasteConnectionService();
-      service.setMockTransports(
-        lan: false,
-        mqtt: false,
-        ble: true,
-      );
+      service.setMockTransports(lan: false, mqtt: false, ble: true);
 
       expect(service.transportMode, TransportMode.ble);
       expect(service.isBleConnected, isTrue);
       expect(service.isNodeOnline, isTrue);
+      service.dispose();
     });
 
-    test('Reports TransportMode.disconnected when all transports are inactive', () {
+    test(
+        'Reports TransportMode.disconnected when all transports are inactive',
+        () {
       final service = WasteConnectionService();
-      service.setMockTransports(
-        lan: false,
-        mqtt: false,
-        ble: false,
-      );
+      service.setMockTransports(lan: false, mqtt: false, ble: false);
 
       expect(service.transportMode, TransportMode.disconnected);
       expect(service.isNodeOnline, isFalse);
+      service.dispose();
     });
 
-    test('Rejects custom animation upload and reset when all transports are disconnected', () async {
+    test(
+        'Rejects custom animation upload and reset when all transports are disconnected',
+        () async {
       final service = WasteConnectionService();
       service.setMockTransports(lan: false, mqtt: false, ble: false);
 
@@ -356,9 +484,11 @@ void main() {
       final resetResult = await service.resetCustomAnimation();
       expect(resetResult, isFalse);
       expect(service.statusMessage, contains('Cannot reset'));
+      service.dispose();
     });
 
-    test('Honors explicit TransportPreference pinning over Auto priority', () async {
+    test('Honors explicit TransportPreference pinning over Auto priority',
+        () async {
       SharedPreferences.setMockInitialValues({});
       final service = WasteConnectionService();
       service.setMockTransports(
@@ -381,6 +511,7 @@ void main() {
 
       await service.setTransportPreference(TransportPreference.auto);
       expect(service.transportMode, TransportMode.lan);
+      service.dispose();
     });
   });
 
@@ -442,12 +573,10 @@ void main() {
         ),
       );
 
-      // Active device is still Kitchen
       expect(service.transportMode, TransportMode.lan);
       expect(service.lanHost, '192.168.1.50');
       expect(service.latestTelemetry?.fillPercent, 40);
 
-      // Switch to Garage and confirm isolated state & facade delegation
       await service.selectActiveDevice('smartbin_s3_garage');
       expect(service.activeDeviceId, 'smartbin_s3_garage');
       expect(service.transportMode, TransportMode.ble);
@@ -456,11 +585,11 @@ void main() {
       expect(service.latestTelemetry?.fillPercent, 95);
       expect(service.history.length, 1);
 
-      // Remove Garage and verify fallback to remaining device
       await service.removeDevice('smartbin_s3_garage');
       expect(service.devices.length, 1);
       expect(service.activeDeviceId, 'smartbin_s3_kitchen');
       expect(service.latestTelemetry?.fillPercent, 40);
+      service.dispose();
     });
 
     test('Migrates legacy V1 single-device prefs and persists V2 registry',
@@ -480,44 +609,72 @@ void main() {
       expect(service.lanHost, '192.168.1.77');
       expect(service.lanPort, 8080);
       expect(service.preferredTransport, TransportPreference.mqtt);
-      // Avoid actual socket timers hanging if any
       service.disconnectLan(deviceId: 'smartbin_s3_legacy');
+      service.dispose();
     });
   });
 
-  group('AnimationUploadSheet & Dashboard UI Integration Tests', () {
-    testWidgets('Renders OLED Animation launcher button and opens AnimationUploadSheet',
+  group('Multi-Device UI, DeviceScreen & Sheet Integration Tests', () {
+    testWidgets(
+        'Renders MainPage, opens DeviceScreen with full-bin alert & battery card, and launches CalibrationSheet',
         (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({
+        'waste_telemetry_history_v1': [
+          jsonEncode({
+            'device_id': 'smartbin_s3_test01',
+            'trigger': 'lid_close',
+            'fill_percent': 98,
+            'distance_cm': 10.4,
+            'full_alert': true,
+            'lid_state': 'closed',
+            'open_cycles': 77,
+            'wifi_rssi': -55,
+            'uptime_s': 7200,
+            'battery_present': true,
+            'battery_pct': 82,
+            'battery_v': 4.02,
+            'battery_ma': 45.0,
+            'battery_charging': false,
+            'battery_low': false,
+            'timestamp_ms': 1700000000000,
+          }),
+        ],
+      });
+
       final service = WasteConnectionService();
-      service.setMockTransports(
-        lan: true,
-        mqtt: false,
-        ble: false,
-        lanHost: '192.168.1.50',
-      );
+      await service.init();
 
       await tester.pumpWidget(WasteCompanionApp(service: service));
       await tester.pumpAndSettle();
 
-      // Check badge shows LAN (Local)
-      expect(find.text('LAN (Local)'), findsOneWidget);
+      // Verify branding and device card on MainPage
+      expect(find.text('W.A.S.T.E.'), findsOneWidget);
+      expect(find.text('smartbin_s3_test01'), findsOneWidget);
+      expect(find.text('98%'), findsOneWidget);
+      expect(find.text('82%'), findsOneWidget);
 
-      // Verify OLED animation button is present in AppBar
-      final animButtonFinder = find.byTooltip('OLED Animation (.wbin)');
-      expect(animButtonFinder, findsOneWidget);
-
-      // Tap to open bottom sheet
-      await tester.tap(animButtonFinder);
+      // Tap device card to open DeviceScreen modal sheet
+      await tester.tap(find.text('smartbin_s3_test01'));
       await tester.pumpAndSettle();
 
-      // Verify AnimationUploadSheet modal title and controls appear
-      expect(find.text('Custom OLED Animation (.wbin)'), findsOneWidget);
-      expect(find.text('Pick GIF File'), findsOneWidget);
-      expect(find.text('Demo Pattern'), findsOneWidget);
-      expect(find.byKey(const Key('reset_anim_button')), findsOneWidget);
+      expect(find.textContaining('BIN FULL ALERT'), findsOneWidget);
+      expect(find.byKey(const Key('open_lid_button')), findsOneWidget);
+      expect(find.byKey(const Key('close_lid_button')), findsOneWidget);
+      expect(find.byKey(const Key('measure_now_button')), findsOneWidget);
+      expect(find.textContaining('INA219 Battery'), findsOneWidget);
+
+      // Open CalibrationSheet from DeviceScreen
+      await tester.tap(find.text('Calibrate'));
+      await tester.pumpAndSettle();
+      expect(find.text('Sensor & Power Calibration'), findsOneWidget);
+      expect(find.text('HUD+Cat'), findsOneWidget);
+      expect(find.text('Apply Configuration to W.A.S.T.E. Node'), findsOneWidget);
+
+      service.dispose();
     });
 
-    testWidgets('Renders Connection Selector and LAN HTTP controls inside Connectivity sheet',
+    testWidgets(
+        'Opens BleProvisionSheet from Connect FAB with blank MQTT filter default',
         (WidgetTester tester) async {
       SharedPreferences.setMockInitialValues({});
       final service = WasteConnectionService();
@@ -531,11 +688,7 @@ void main() {
       await tester.pumpWidget(WasteCompanionApp(service: service));
       await tester.pumpAndSettle();
 
-      expect(find.text('LAN (Local)'), findsOneWidget);
-
-      final connButtonFinder = find.byTooltip('Connections (LAN, MQTT, BLE)');
-      expect(connButtonFinder, findsOneWidget);
-      await tester.tap(connButtonFinder);
+      await tester.tap(find.byKey(const Key('add_device_fab')));
       await tester.pumpAndSettle();
 
       expect(find.text('Tri-Mode Connectivity & Setup'), findsOneWidget);
@@ -546,36 +699,33 @@ void main() {
       expect(find.byKey(const Key('probe_mdns_button')), findsOneWidget);
       expect(find.byKey(const Key('disconnect_lan_button')), findsOneWidget);
 
-      // Tap "Use .local" quick-fill chip
       await tester.tap(find.byKey(const Key('use_mdns_local_button')));
       await tester.pumpAndSettle();
       expect(find.text('smartbin_s3.local'), findsOneWidget);
 
-      // Switch active selector from Auto to MQTT and verify mode updates
       await tester.tap(find.text('MQTT'));
       await tester.pumpAndSettle();
       expect(service.preferredTransport, TransportPreference.mqtt);
       expect(service.transportMode, TransportMode.mqtt);
 
-      // Disconnect LAN and confirm LAN status pill updates
       await tester.tap(find.byKey(const Key('disconnect_lan_button')));
       await tester.pumpAndSettle();
       expect(service.isLanConnected, isFalse);
       expect(find.byKey(const Key('disconnect_lan_button')), findsNothing);
+
+      service.dispose();
     });
 
-    testWidgets('Renders preview canvas, scrubbing slider, and handles demo pattern',
+    testWidgets(
+        'Renders preview canvas, scrubbing slider, and handles mocked reset in AnimationUploadSheet',
         (WidgetTester tester) async {
-      final service = WasteConnectionService();
+      final mockClient = MockClient((req) async => http.Response('{}', 200));
+      final service = WasteConnectionService(httpClient: mockClient);
       service.setMockTransports(lan: true, lanHost: '192.168.1.50');
 
-      // Create a test 3-frame animation
-      final f1 = Uint8List(1024);
-      final f2 = Uint8List(1024);
-      final f3 = Uint8List(1024);
-      f1[0] = 0xFF;
-      f2[128] = 0xFF;
-      f3[256] = 0xFF;
+      final f1 = Uint8List(1024)..[0] = 0xFF;
+      final f2 = Uint8List(1024)..[128] = 0xFF;
+      final f3 = Uint8List(1024)..[256] = 0xFF;
 
       final testAnim = WbinAnimation(
         frames: [
@@ -602,22 +752,20 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Verify frame counter and slider
       expect(find.text('1 / 3'), findsOneWidget);
-      final sliderFinder = find.byKey(const Key('frame_scrub_slider'));
-      expect(sliderFinder, findsOneWidget);
-
-      // Verify upload button reflects LAN mode
+      expect(find.byKey(const Key('frame_scrub_slider')), findsOneWidget);
       expect(find.text('Upload Animation (3 frames)'), findsOneWidget);
       expect(find.textContaining('Route: Local LAN'), findsOneWidget);
 
-      // Tap Reset button
       final resetFinder = find.byKey(const Key('reset_anim_button'));
-      expect(resetFinder, findsOneWidget);
       await tester.ensureVisible(resetFinder);
       await tester.pumpAndSettle();
       await tester.tap(resetFinder);
       await tester.pumpAndSettle();
+      expect(find.textContaining('Reset to compiled Dancing Cat mascot'),
+          findsOneWidget);
+
+      service.dispose();
     });
   });
 }

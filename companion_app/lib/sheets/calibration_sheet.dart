@@ -17,6 +17,27 @@ class _CalibrationSheetState extends State<CalibrationSheet> {
   double _periodicMinutes = 15.0;
   double _oledSleepSeconds = 0.0;
   String _oledUiMode = 'hud_mascot';
+  double _holdOpenSeconds = 3.0;
+  double _battCapacityMah = 2400.0;
+  double _battLowPct = 15.0;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final cfg = widget.service.binConfig;
+    _fullCm = cfg.fullCm.clamp(5.0, 25.0);
+    _emptyCm = cfg.emptyCm.clamp(15.0, 80.0);
+    if (_emptyCm <= _fullCm + 2.0) {
+      _emptyCm = (_fullCm + 5.0).clamp(15.0, 80.0);
+    }
+    _periodicMinutes = (cfg.periodicIntervalS / 60.0).clamp(1.0, 60.0);
+    _oledSleepSeconds = cfg.oledSleepTimeoutS.toDouble().clamp(0.0, 120.0);
+    _oledUiMode = cfg.oledUiMode;
+    _holdOpenSeconds = cfg.holdOpenS.toDouble().clamp(1.0, 60.0);
+    _battCapacityMah = cfg.battCapacityMah.toDouble().clamp(100.0, 20000.0);
+    _battLowPct = cfg.battLowPct.toDouble().clamp(5.0, 50.0);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -34,9 +55,11 @@ class _CalibrationSheetState extends State<CalibrationSheet> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text(
-                'Sensor & Power Calibration',
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+              const Expanded(
+                child: Text(
+                  'Sensor & Power Calibration',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                ),
               ),
               IconButton(
                 icon: const Icon(Icons.close),
@@ -46,7 +69,7 @@ class _CalibrationSheetState extends State<CalibrationSheet> {
           ),
           const SizedBox(height: 4),
           const Text(
-            'Updates are persisted to ESP32-S3 NVS over MQTT or BLE GATT (0xFF06).',
+            'Updates are persisted to ESP32-S3 NVS over LAN HTTP, MQTT, or BLE GATT (0xFF06).',
             style: TextStyle(color: Colors.white60, fontSize: 13),
           ),
           const SizedBox(height: 16),
@@ -62,7 +85,7 @@ class _CalibrationSheetState extends State<CalibrationSheet> {
               setState(() {
                 _fullCm = v;
                 if (_emptyCm <= _fullCm + 2.0) {
-                  _emptyCm = (_fullCm + 5.0).clamp(10.0, 80.0);
+                  _emptyCm = (_fullCm + 5.0).clamp(15.0, 80.0);
                 }
               });
             },
@@ -84,20 +107,30 @@ class _CalibrationSheetState extends State<CalibrationSheet> {
             },
           ),
 
-          Text('Periodic Background Check: ${_periodicMinutes.toInt()} min'),
+          Text('Lid Hold-Open Duration: ${_holdOpenSeconds.round()} s'),
+          Slider(
+            value: _holdOpenSeconds,
+            min: 1.0,
+            max: 60.0,
+            divisions: 59,
+            label: '${_holdOpenSeconds.round()} s',
+            onChanged: (v) => setState(() => _holdOpenSeconds = v),
+          ),
+
+          Text('Periodic Background Check: ${_periodicMinutes.round()} min'),
           Slider(
             value: _periodicMinutes,
             min: 1.0,
             max: 60.0,
             divisions: 59,
-            label: '${_periodicMinutes.toInt()} min',
+            label: '${_periodicMinutes.round()} min',
             onChanged: (v) => setState(() => _periodicMinutes = v),
           ),
 
           Text(
             _oledSleepSeconds == 0
                 ? 'Core 1 OLED Mode: Always On (0s)'
-                : 'Core 1 OLED Auto-Sleep: ${_oledSleepSeconds.toInt()}s after activity',
+                : 'Core 1 OLED Auto-Sleep: ${_oledSleepSeconds.round()}s after activity',
           ),
           Slider(
             value: _oledSleepSeconds,
@@ -106,7 +139,7 @@ class _CalibrationSheetState extends State<CalibrationSheet> {
             divisions: 12,
             label: _oledSleepSeconds == 0
                 ? 'Always On'
-                : '${_oledSleepSeconds.toInt()}s',
+                : '${_oledSleepSeconds.round()}s',
             onChanged: (v) => setState(() => _oledSleepSeconds = v),
           ),
 
@@ -128,25 +161,71 @@ class _CalibrationSheetState extends State<CalibrationSheet> {
             ),
           ),
 
+          const Divider(height: 24),
+          const Text(
+            'INA219 Battery Monitor',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 8),
+
+          Text('Battery Capacity: ${_battCapacityMah.round()} mAh'),
+          Slider(
+            value: _battCapacityMah,
+            min: 100.0,
+            max: 20000.0,
+            divisions: 199,
+            label: '${_battCapacityMah.round()} mAh',
+            onChanged: (v) => setState(() => _battCapacityMah = v),
+          ),
+
+          Text('Low-Battery Alert Threshold: ${_battLowPct.round()}%'),
+          Slider(
+            value: _battLowPct,
+            min: 5.0,
+            max: 50.0,
+            divisions: 45,
+            label: '${_battLowPct.round()}%',
+            onChanged: (v) => setState(() => _battLowPct = v),
+          ),
+
           const SizedBox(height: 16),
           SizedBox(
             width: double.infinity,
             child: FilledButton.icon(
               icon: const Icon(Icons.tune),
-              label: const Text('Apply Configuration to W.A.S.T.E. Node'),
-              onPressed: () async {
-                final cfg = WasteBinConfig(
-                  fullCm: _fullCm,
-                  emptyCm: _emptyCm,
-                  periodicIntervalS: (_periodicMinutes * 60).toInt(),
-                  oledSleepTimeoutS: _oledSleepSeconds.toInt(),
-                  oledUiMode: _oledUiMode,
-                );
-                await widget.service.updateBinConfig(cfg);
-                if (context.mounted) {
-                  Navigator.pop(context);
-                }
-              },
+              label: Text(_saving
+                  ? 'Applying...'
+                  : 'Apply Configuration to W.A.S.T.E. Node'),
+              onPressed: _saving
+                  ? null
+                  : () async {
+                      setState(() => _saving = true);
+                      final cfg = WasteBinConfig(
+                        fullCm: _fullCm,
+                        emptyCm: _emptyCm,
+                        periodicIntervalS: (_periodicMinutes.round() * 60),
+                        oledSleepTimeoutS: _oledSleepSeconds.round(),
+                        oledUiMode: _oledUiMode,
+                        holdOpenS: _holdOpenSeconds.round(),
+                        battCapacityMah: _battCapacityMah.round(),
+                        battLowPct: _battLowPct.round(),
+                      );
+                      final ok = await widget.service.updateBinConfig(cfg);
+                      if (!context.mounted) return;
+                      setState(() => _saving = false);
+                      if (ok) {
+                        Navigator.pop(context);
+                      } else {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Configuration failed: ${widget.service.statusMessage}',
+                            ),
+                            backgroundColor: Colors.redAccent,
+                          ),
+                        );
+                      }
+                    },
             ),
           ),
         ],

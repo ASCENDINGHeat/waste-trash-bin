@@ -18,20 +18,21 @@ class WasteCompanionApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'W.A.S.T.E.',
-      debugShowCheckedModeBanner: true, //! change it in the release app
+      debugShowCheckedModeBanner: false,
       themeMode: ThemeMode.dark,
       darkTheme: ThemeData(
-          useMaterial3: true,
+        useMaterial3: true,
+        brightness: Brightness.dark,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: Colors.tealAccent,
           brightness: Brightness.dark,
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: Colors.tealAccent,
-            brightness: Brightness.dark,
-            surface: const Color(0xFF0E1318),
-          ),
-          scaffoldBackgroundColor: const Color(0xFF090D11),
-          textTheme: GoogleFonts.poppinsTextTheme(
-            ThemeData(brightness: Brightness.dark).textTheme,
-          )),
+          surface: const Color(0xFF0E1318),
+        ),
+        scaffoldBackgroundColor: const Color(0xFF090D11),
+        textTheme: GoogleFonts.poppinsTextTheme(
+          ThemeData(brightness: Brightness.dark).textTheme,
+        ),
+      ),
       home: MainShell(service: service),
     );
   }
@@ -47,55 +48,89 @@ class MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<MainShell> {
+  int _activeAlertCount(WasteConnectionService svc) {
+    int count = 0;
+    for (final d in svc.devices) {
+      final t = d.latestTelemetry;
+      if (t != null && (t.fullAlert || t.fillPercent >= 95)) count++;
+      if (t != null && t.batteryPresent && t.batteryLow) count++;
+    }
+    return count;
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        title: Text(
-          "Dashboard",
-          style: TextStyle(
-            fontWeight: FontWeight.bold,
-            letterSpacing: 1.5,
-            fontSize: 20,
+    return ListenableBuilder(
+      listenable: widget.service,
+      builder: (context, _) {
+        final alertCount = _activeAlertCount(widget.service);
+        return Scaffold(
+          appBar: AppBar(
+            backgroundColor: Colors.transparent,
+            title: const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'W.A.S.T.E.',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: 1.8,
+                    fontSize: 20,
+                  ),
+                ),
+                Text(
+                  'Smart Receptacle Dashboard',
+                  style: TextStyle(
+                    fontSize: 10,
+                    color: Colors.white60,
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              IconButton(
+                tooltip: 'Notifications',
+                icon: Badge(
+                  isLabelVisible: alertCount > 0,
+                  label: Text('$alertCount'),
+                  child: const Icon(Icons.notifications_outlined),
+                ),
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => NotificationPage(service: widget.service),
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Settings',
+                icon: const Icon(Icons.settings_outlined),
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => SettingsPage(service: widget.service),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ),
-        actions: [
-          IconButton(
-            tooltip: "Notifications",
-            icon: const Icon(Icons.notifications),
-            onPressed: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => NotificationPage(service: widget.service))),
+          body: MainPage(service: widget.service),
+          floatingActionButton: FloatingActionButton.extended(
+            key: const Key('add_device_fab'),
+            onPressed: _showAddDeviceSheet,
+            tooltip: 'Connections (LAN, MQTT, BLE)',
+            icon: const Icon(Icons.settings_input_antenna),
+            label: const Text('Connect'),
           ),
-          IconButton(
-            tooltip: "Settings",
-            icon: const Icon(Icons.settings),
-            onPressed: () => Navigator.of(context)
-                .push(MaterialPageRoute(builder: (_) => const SettingsPage())),
-          )
-        ],
-      ),
-      body: MainPage(service: widget.service),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _showAddDeviceSheet,
-        tooltip: "Add Device",
-        child: const Icon(Icons.add),
-      ),
+        );
+      },
     );
   }
 
   void _showAddDeviceSheet() {
     showModalBottomSheet(
       context: context,
-      isScrollControlled: false,
-      showDragHandle: true,
-      builder: (_) => Padding(
-        padding: EdgeInsets.all(96),
-        child: const Text(
-          "Add New Device",
-          style: TextStyle(fontSize: 24),
-        ),
-      ),
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => BleProvisionSheet(service: widget.service),
     );
   }
 }

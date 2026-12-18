@@ -38,15 +38,27 @@ class WasteConnectionService extends ChangeNotifier {
   };
   String _activeDeviceId = defaultPlaceholderDeviceId;
 
-  String _mqttBrokerUri = 'mqtt://broker.emqx.io:1883';
+  String _mqttBrokerUri = 'mqtt://broker.hivemq.com:1883';
   String _mqttDeviceFilter = '';
   bool _mqttConnected = false;
   MqttServerClient? _mqttClient;
   StreamSubscription<List<MqttReceivedMessage<MqttMessage?>>>? _mqttUpdatesSub;
 
+  final http.Client _httpClient;
+  final bool _ownsHttpClient;
+  bool _disposed = false;
+
   String _statusMessage = 'Idle — Connect via LAN, MQTT or BLE';
 
-  WasteConnectionService();
+  WasteConnectionService({http.Client? httpClient})
+      : _httpClient = httpClient ?? http.Client(),
+        _ownsHttpClient = httpClient == null;
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
 
   // -------------------- Device Registry Helpers --------------------
 
@@ -101,6 +113,8 @@ class WasteConnectionService extends ChangeNotifier {
           existing.lanConnected = true;
           existing.lanDeviceIp = current.lanDeviceIp;
         }
+        existing.mergeHistoryFrom(current);
+        existing.transferOrCloseBleFrom(current);
         current.cancelLanTimer();
         current.lanConnected = false;
         _devices.remove(defaultPlaceholderDeviceId);
@@ -126,12 +140,9 @@ class WasteConnectionService extends ChangeNotifier {
 
   WasteDeviceSession? getDevice(String deviceId) => _devices[deviceId.trim()];
 
-  String get activeDeviceId {
-    final active = activeDevice;
-    return active.latestTelemetry?.deviceId.isNotEmpty == true
-        ? active.latestTelemetry!.deviceId
-        : active.deviceId;
-  }
+  String get activeDeviceId => activeDevice.deviceId;
+
+  WasteBinConfig get binConfig => activeDevice.binConfig;
 
   String get mqttBrokerUri => _mqttBrokerUri;
   String get mqttDeviceFilter => _mqttDeviceFilter;
@@ -336,9 +347,25 @@ class WasteConnectionService extends ChangeNotifier {
       }
     } else {
       // One-time migration from V1 single-device preferences
+      final rawList = prefs.getStringList(_legacyHistoryKey) ?? [];
+      final parsedHistory = <WasteTelemetry>[];
+      String inferredHistoryId = '';
+      for (final item in rawList) {
+        final parsed = WasteTelemetry.tryParse(item);
+        if (parsed != null) {
+          parsedHistory.add(parsed);
+          if (parsed.deviceId.isNotEmpty) {
+            inferredHistoryId = parsed.deviceId;
+          }
+        }
+      }
+
       final legacyId = prefs.getString(_legacyDeviceIdKey)?.trim() ?? '';
-      final initialId =
-          legacyId.isNotEmpty ? legacyId : defaultPlaceholderDeviceId;
+      final initialId = legacyId.isNotEmpty
+          ? legacyId
+          : (inferredHistoryId.isNotEmpty
+              ? inferredHistoryId
+              : defaultPlaceholderDeviceId);
       final session = WasteDeviceSession(
         deviceId: initialId,
         lanHost: prefs.getString(_legacyLanHostKey) ?? '',
@@ -355,12 +382,8 @@ class WasteConnectionService extends ChangeNotifier {
         }
       }
 
-      final rawList = prefs.getStringList(_legacyHistoryKey) ?? [];
-      for (final item in rawList) {
-        final parsed = WasteTelemetry.tryParse(item);
-        if (parsed != null) {
-          session.addTelemetry(parsed);
-        }
+      for (final parsed in parsedHistory) {
+        session.addTelemetry(parsed);
       }
 
       _devices
@@ -373,10 +396,12 @@ class WasteConnectionService extends ChangeNotifier {
       }
     }
 
+    if (_disposed) return;
     notifyListeners();
 
     // Auto-reconnect any saved LAN endpoints on startup
     for (final session in List<WasteDeviceSession>.from(_devices.values)) {
+      if (_disposed) break;
       if (session.lanHost.isNotEmpty && session.allowLan) {
         unawaited(connectLan(deviceId: session.deviceId));
       }
@@ -446,6 +471,9 @@ class WasteConnectionService extends ChangeNotifier {
     String? deviceId,
   }) async {
     var session = _targetSession(deviceId);
+    if (session.lanConnecting) {
+      return false;
+    }
     final explicitDeviceTarget = deviceId != null;
 
     if (host != null) {
@@ -470,19 +498,27 @@ class WasteConnectionService extends ChangeNotifier {
         'Connecting LAN (http://${session.lanHost}:${session.lanPort})...';
     notifyListeners();
     await _persistRegistry();
+    if (_disposed) {
+      session.lanConnecting = false;
+      return false;
+    }
 
     final hostSnapshot = session.lanHost;
     final portSnapshot = session.lanPort;
 
     try {
       final uri = Uri.parse('http://$hostSnapshot:$portSnapshot/api/status');
-      final resp = await http.get(uri).timeout(const Duration(seconds: 4));
+      final resp =
+          await _httpClient.get(uri).timeout(const Duration(seconds: 4));
+      if (_disposed) return false;
       if (resp.statusCode == 200) {
         String reportedIp = '';
         String reportedId = '';
+        Map<String, dynamic>? decodedMap;
         try {
           final decoded = jsonDecode(resp.body);
           if (decoded is Map<String, dynamic>) {
+            decodedMap = decoded;
             reportedId = (decoded['device_id'] as String?)?.trim() ?? '';
             reportedIp = (decoded['ip'] as String?)?.trim() ?? '';
           }
@@ -504,6 +540,12 @@ class WasteConnectionService extends ChangeNotifier {
 
         if (reportedIp.isNotEmpty) {
           session.lanDeviceIp = reportedIp;
+        }
+        if (decodedMap != null) {
+          session.binConfig = WasteBinConfig.fromStatusJson(
+            decodedMap,
+            fallback: session.binConfig,
+          );
         }
         session.lanConnected = true;
 
@@ -558,15 +600,28 @@ class WasteConnectionService extends ChangeNotifier {
     session.cancelLanTimer();
     session.lanPollTimer =
         Timer.periodic(const Duration(seconds: 4), (_) async {
-      if (!session.lanConnected || session.lanHost.isEmpty) {
+      if (_disposed || !session.lanConnected || session.lanHost.isEmpty) {
         session.cancelLanTimer();
         return;
       }
+      if (session.lanPollingInFlight) return;
+      session.lanPollingInFlight = true;
       try {
         final uri = Uri.parse(
             'http://${session.lanHost}:${session.lanPort}/api/status');
-        final resp = await http.get(uri).timeout(const Duration(seconds: 3));
+        final resp =
+            await _httpClient.get(uri).timeout(const Duration(seconds: 3));
+        if (_disposed) return;
         if (resp.statusCode == 200) {
+          try {
+            final decoded = jsonDecode(resp.body);
+            if (decoded is Map<String, dynamic>) {
+              session.binConfig = WasteBinConfig.fromStatusJson(
+                decoded,
+                fallback: session.binConfig,
+              );
+            }
+          } catch (_) {}
           final parsed = WasteTelemetry.tryParse(resp.body);
           if (parsed != null) {
             await _recordTelemetry(parsed, deviceId: session.deviceId);
@@ -578,6 +633,8 @@ class WasteConnectionService extends ChangeNotifier {
       } catch (_) {
         session.lanConnected = false;
         notifyListeners();
+      } finally {
+        session.lanPollingInFlight = false;
       }
     });
   }
@@ -658,14 +715,25 @@ class WasteConnectionService extends ChangeNotifier {
     client.secure = isSecure;
     client.logging(on: false);
 
+    void attachUpdatesListener() {
+      if (_mqttClient != client) return;
+      final updates = client.updates;
+      if (updates != null && _mqttUpdatesSub == null) {
+        _mqttUpdatesSub = updates.listen(_onMqttMessage);
+      }
+    }
+
     client.onConnected = () {
+      if (_mqttClient != client) return;
       _mqttConnected = true;
       _statusMessage = 'MQTT Connected ($host:$port)';
+      attachUpdatesListener();
       _subscribeMqttTopics();
       notifyListeners();
     };
 
     client.onDisconnected = () {
+      if (_mqttClient != client) return;
       _mqttConnected = false;
       final active = activeDevice;
       _statusMessage = active.lanConnected
@@ -675,8 +743,10 @@ class WasteConnectionService extends ChangeNotifier {
     };
 
     client.onAutoReconnected = () {
+      if (_mqttClient != client) return;
       _mqttConnected = true;
       _statusMessage = 'MQTT Reconnected ($host:$port)';
+      attachUpdatesListener();
       _subscribeMqttTopics();
       notifyListeners();
     };
@@ -685,11 +755,12 @@ class WasteConnectionService extends ChangeNotifier {
 
     try {
       await client.connect(username, password);
-      await _mqttUpdatesSub?.cancel();
-      _mqttUpdatesSub = client.updates?.listen(_onMqttMessage);
+      attachUpdatesListener();
     } catch (e) {
-      _mqttConnected = false;
-      _statusMessage = 'MQTT Error: $e';
+      if (_mqttClient == client) {
+        _mqttConnected = false;
+        _statusMessage = 'MQTT Error: $e';
+      }
       client.disconnect();
       notifyListeners();
     }
@@ -846,7 +917,7 @@ class WasteConnectionService extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
-      session.bleConnected = false;
+      await session.closeBleResources();
       _statusMessage = 'BLE Connection Failed: $e';
       notifyListeners();
       return false;
@@ -942,8 +1013,11 @@ class WasteConnectionService extends ChangeNotifier {
           uri = Uri.parse('$base/api/lid');
           body = jsonEncode({
             'action': 'open',
-            'hold_s': cmdPayload['hold_s'] ?? 5,
+            'hold_s': ((cmdPayload['hold_s'] as num?)?.toInt() ?? 3).clamp(1, 60),
           });
+        } else if (cmdName == 'close_lid' || cmdPayload['action'] == 'close') {
+          uri = Uri.parse('$base/api/lid');
+          body = jsonEncode({'action': 'close'});
         } else if (cmdName == 'measure_now') {
           uri = Uri.parse('$base/api/measure');
           body = jsonEncode({});
@@ -958,7 +1032,7 @@ class WasteConnectionService extends ChangeNotifier {
           body = rawJson;
         }
 
-        final resp = await http
+        final resp = await _httpClient
             .post(
               uri,
               headers: {'Content-Type': 'application/json'},
@@ -1020,14 +1094,28 @@ class WasteConnectionService extends ChangeNotifier {
   Future<bool> triggerMeasureNow({String? deviceId}) =>
       sendCommandMap({'cmd': 'measure_now'}, deviceId: deviceId);
 
-  Future<bool> triggerOpenLid({int holdSeconds = 5, String? deviceId}) =>
+  Future<bool> triggerOpenLid({int holdSeconds = 3, String? deviceId}) =>
       sendCommandMap(
-        {'cmd': 'open_lid', 'hold_s': holdSeconds},
+        {'cmd': 'open_lid', 'hold_s': holdSeconds.clamp(1, 60)},
         deviceId: deviceId,
       );
 
-  Future<bool> updateBinConfig(WasteBinConfig cfg, {String? deviceId}) =>
-      sendCommandMap(cfg.toCommandJson(), deviceId: deviceId);
+  Future<bool> openLid({int holdSeconds = 3, String? deviceId}) =>
+      triggerOpenLid(holdSeconds: holdSeconds, deviceId: deviceId);
+
+  Future<bool> closeLid({String? deviceId}) => sendCommandMap(
+        {'cmd': 'close_lid', 'action': 'close'},
+        deviceId: deviceId,
+      );
+
+  Future<bool> updateBinConfig(WasteBinConfig cfg, {String? deviceId}) async {
+    final ok = await sendCommandMap(cfg.toCommandJson(), deviceId: deviceId);
+    if (ok) {
+      _targetSession(deviceId).binConfig = cfg;
+      notifyListeners();
+    }
+    return ok;
+  }
 
   // -------------------- Custom OLED Animation Upload & Reset --------------------
 
@@ -1061,32 +1149,27 @@ class WasteConnectionService extends ChangeNotifier {
         request.headers['Content-Type'] = 'application/octet-stream';
         request.contentLength = wbinBytes.length;
 
-        final client = http.Client();
-        try {
-          final responseFuture = client.send(request);
-          const chunkSize = 4096;
-          int sent = 0;
-          for (int i = 0; i < wbinBytes.length; i += chunkSize) {
-            final end = math.min(i + chunkSize, wbinBytes.length);
-            request.sink.add(wbinBytes.sublist(i, end));
-            sent += (end - i);
-            onProgress?.call(sent / wbinBytes.length);
-          }
-          await request.sink.close();
-          final res = await responseFuture.timeout(const Duration(seconds: 15));
-          if (res.statusCode == 200) {
-            onProgress?.call(1.0);
-            _statusMessage =
-                'Uploaded custom animation to ${session.displayName} via LAN!';
-            notifyListeners();
-            return true;
-          } else {
-            _statusMessage = 'LAN Upload Failed: HTTP ${res.statusCode}';
-            notifyListeners();
-            return false;
-          }
-        } finally {
-          client.close();
+        final responseFuture = _httpClient.send(request);
+        const chunkSize = 4096;
+        int sent = 0;
+        for (int i = 0; i < wbinBytes.length; i += chunkSize) {
+          final end = math.min(i + chunkSize, wbinBytes.length);
+          request.sink.add(wbinBytes.sublist(i, end));
+          sent += (end - i);
+          onProgress?.call(sent / wbinBytes.length);
+        }
+        await request.sink.close();
+        final res = await responseFuture.timeout(const Duration(seconds: 15));
+        if (res.statusCode == 200) {
+          onProgress?.call(1.0);
+          _statusMessage =
+              'Uploaded custom animation to ${session.displayName} via LAN!';
+          notifyListeners();
+          return true;
+        } else {
+          _statusMessage = 'LAN Upload Failed: HTTP ${res.statusCode}';
+          notifyListeners();
+          return false;
         }
       } catch (e) {
         _statusMessage = 'LAN Upload Error: $e';
@@ -1102,7 +1185,8 @@ class WasteConnectionService extends ChangeNotifier {
             'Uploading ${wbinBytes.length} bytes to ${session.displayName} via BLE 0xFF07...';
         notifyListeners();
 
-        const int chunkSize = 244;
+        final int chunkSize =
+            ((session.bleDevice?.mtuNow ?? 23) - 3).clamp(20, 244);
         int sent = 0;
         for (int i = 0; i < wbinBytes.length; i += chunkSize) {
           final end = math.min(i + chunkSize, wbinBytes.length);
@@ -1141,7 +1225,7 @@ class WasteConnectionService extends ChangeNotifier {
       try {
         final uri = Uri.parse(
             'http://${session.lanHost}:${session.lanPort}/api/oled/reset');
-        final resp = await http
+        final resp = await _httpClient
             .post(
               uri,
               headers: {'Content-Type': 'application/json'},
@@ -1205,6 +1289,7 @@ class WasteConnectionService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     for (final session in _devices.values) {
       session.cancelLanTimer();
       unawaited(session.closeBleResources());
@@ -1213,6 +1298,9 @@ class WasteConnectionService extends ChangeNotifier {
     _mqttUpdatesSub = null;
     _mqttClient?.disconnect();
     _mqttClient = null;
+    if (_ownsHttpClient) {
+      _httpClient.close();
+    }
     super.dispose();
   }
 }

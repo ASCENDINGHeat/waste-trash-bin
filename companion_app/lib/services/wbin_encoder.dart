@@ -177,6 +177,11 @@ class WbinEncoder {
     if (rawFrames.isEmpty) {
       throw const FormatException('Decoded GIF contains 0 frames');
     }
+    if (rawFrames.length > maxFrames) {
+      throw ArgumentError(
+        'GIF contains ${rawFrames.length} frames, exceeding maximum of $maxFrames',
+      );
+    }
 
     final frames = <WbinFrame>[];
 
@@ -245,7 +250,9 @@ class WbinEncoder {
         }
       }
 
-      // Pack into SSD1306 Page-Addressed Format (8 pages x 128 cols = 1024 bytes)
+      // Pack into SSD1306 Page-Addressed Format (8 pages x 128 cols = 1024 bytes).
+      // Pixel bits are kept non-inverted; inversion is signaled via WBIN_FLAG_INVERT
+      // and applied at render time by OledCanvasPainter and ESP32-S3 firmware.
       final pageBuf = Uint8List(frameBytes);
       final previewRgba = Uint8List(oledWidth * oledHeight * 4);
 
@@ -255,11 +262,10 @@ class WbinEncoder {
           for (int bit = 0; bit < 8; bit++) {
             final int y = page * 8 + bit;
             final bool isWhite = bw[y * oledWidth + x] == 1;
-            final bool bitVal = invert ? !isWhite : isWhite;
-            if (bitVal) b |= (1 << bit);
+            if (isWhite) b |= (1 << bit);
 
             final int pIdx = (y * oledWidth + x) * 4;
-            final int colorVal = bitVal ? 0xFF : 0x00;
+            final int colorVal = isWhite ? 0xFF : 0x00;
             previewRgba[pIdx] = colorVal;
             previewRgba[pIdx + 1] = colorVal;
             previewRgba[pIdx + 2] = colorVal;
@@ -422,6 +428,11 @@ class WbinEncoder {
       );
     }
     final targetFps = wbinBytes[6];
+    if (targetFps < minFps || targetFps > maxFps) {
+      throw FormatException(
+        'Invalid target_fps: $targetFps (must be $minFps..$maxFps)',
+      );
+    }
     final flags = wbinBytes[7];
     final payloadBytes = bd.getUint32(8, Endian.little);
     if (payloadBytes != numFrames * frameBytes) {
@@ -429,9 +440,9 @@ class WbinEncoder {
         'Payload size mismatch: $payloadBytes != $numFrames * $frameBytes',
       );
     }
-    if (wbinBytes.length < headerBytes + payloadBytes) {
+    if (wbinBytes.length != headerBytes + payloadBytes) {
       throw FormatException(
-        'Truncated file: length ${wbinBytes.length} < ${headerBytes + payloadBytes}',
+        'Payload length mismatch: got ${wbinBytes.length}, expected ${headerBytes + payloadBytes}',
       );
     }
     final crc32 = bd.getUint32(12, Endian.little);
