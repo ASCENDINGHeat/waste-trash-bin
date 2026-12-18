@@ -26,15 +26,11 @@ function fail(message) {
 }
 
 function replaceOrFail(content, regex, replacement, description) {
-  let matched = false;
-  const updated = content.replace(regex, (...matchArgs) => {
-    matched = true;
-    return typeof replacement === 'function' ? replacement(...matchArgs) : replacement;
-  });
-  if (!matched) {
+  const probe = new RegExp(regex.source, regex.flags.replace('g', ''));
+  if (!probe.test(content)) {
     fail(`Failed to patch ${description}: expected pattern not found.`);
   }
-  return updated;
+  return content.replace(regex, replacement);
 }
 
 function validateBase64Keystore(b64) {
