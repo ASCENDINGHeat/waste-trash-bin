@@ -823,6 +823,18 @@ void main() {
       expect(find.text('Display & LED'), findsOneWidget);
       expect(find.text('All Changes Saved'), findsOneWidget);
 
+      // Switch to Sensor & Alerts tab and verify custom distance inputs (1.1..400.0 cm)
+      await tester.tap(find.text('Sensor & Alerts'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('full_cm_input')), findsOneWidget);
+      expect(find.byKey(const Key('empty_cm_input')), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('full_cm_input')), '1.5');
+      await tester.enterText(find.byKey(const Key('empty_cm_input')), '250.5');
+      await tester.pumpAndSettle();
+      expect(find.text('100% Full Distance: 1.5 cm'), findsOneWidget);
+      expect(find.text('0% Empty Depth: 250.5 cm'), findsOneWidget);
+      expect(find.text('Save 2 Changes'), findsOneWidget);
+
       service.dispose();
     });
 

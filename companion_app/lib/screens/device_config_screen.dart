@@ -20,6 +20,8 @@ class _DeviceConfigScreenState extends State<DeviceConfigScreen>
   late final TextEditingController _deviceNameCtrl;
   late final TextEditingController _mqttUriCtrl;
   late final TextEditingController _lanPortCtrl;
+  late final TextEditingController _fullCmCtrl;
+  late final TextEditingController _emptyCmCtrl;
 
   bool _saving = false;
   bool _actionBusy = false;
@@ -34,6 +36,9 @@ class _DeviceConfigScreenState extends State<DeviceConfigScreen>
     _deviceNameCtrl = TextEditingController(text: _draft.deviceName);
     _mqttUriCtrl = TextEditingController(text: _draft.mqttUri);
     _lanPortCtrl = TextEditingController(text: _draft.lanPort.toString());
+    _fullCmCtrl = TextEditingController(text: _draft.fullCm.toStringAsFixed(1));
+    _emptyCmCtrl =
+        TextEditingController(text: _draft.emptyCm.toStringAsFixed(1));
   }
 
   @override
@@ -42,6 +47,8 @@ class _DeviceConfigScreenState extends State<DeviceConfigScreen>
     _deviceNameCtrl.dispose();
     _mqttUriCtrl.dispose();
     _lanPortCtrl.dispose();
+    _fullCmCtrl.dispose();
+    _emptyCmCtrl.dispose();
     super.dispose();
   }
 
@@ -53,6 +60,8 @@ class _DeviceConfigScreenState extends State<DeviceConfigScreen>
       _deviceNameCtrl.text = _baseline.deviceName;
       _mqttUriCtrl.text = _baseline.mqttUri;
       _lanPortCtrl.text = _baseline.lanPort.toString();
+      _fullCmCtrl.text = _baseline.fullCm.toStringAsFixed(1);
+      _emptyCmCtrl.text = _baseline.emptyCm.toStringAsFixed(1);
     });
   }
 
@@ -98,6 +107,36 @@ class _DeviceConfigScreenState extends State<DeviceConfigScreen>
   Future<void> _saveChanges() async {
     if (_saving) return;
 
+    // Validate distance sensor inputs (firmware supports 1.1..400.0 cm, full < empty)
+    final parsedFull = double.tryParse(_fullCmCtrl.text.trim());
+    final parsedEmpty = double.tryParse(_emptyCmCtrl.text.trim());
+    if (parsedFull == null || parsedFull < 1.1 || parsedFull > 400.0) {
+      _showSnack(
+        '100% Full distance must be between 1.1 and 400.0 cm.',
+        isError: true,
+      );
+      _tabController.animateTo(1);
+      return;
+    }
+    if (parsedEmpty == null || parsedEmpty < 1.1 || parsedEmpty > 400.0) {
+      _showSnack(
+        '0% Empty depth must be between 1.1 and 400.0 cm.',
+        isError: true,
+      );
+      _tabController.animateTo(1);
+      return;
+    }
+    final normalizedFull = double.parse(parsedFull.toStringAsFixed(1));
+    final normalizedEmpty = double.parse(parsedEmpty.toStringAsFixed(1));
+    if (normalizedFull >= normalizedEmpty) {
+      _showSnack(
+        '100% Full distance must be strictly less than 0% Empty depth.',
+        isError: true,
+      );
+      _tabController.animateTo(1);
+      return;
+    }
+
     // Validate LAN port input
     final parsedPort = int.tryParse(_lanPortCtrl.text.trim());
     if (parsedPort == null ||
@@ -111,6 +150,8 @@ class _DeviceConfigScreenState extends State<DeviceConfigScreen>
     }
 
     final candidate = _draft.copyWith(
+      fullCm: normalizedFull,
+      emptyCm: normalizedEmpty,
       deviceName: _deviceNameCtrl.text.trim(),
       mqttUri: _mqttUriCtrl.text.trim(),
       lanPort: parsedPort,
@@ -453,42 +494,119 @@ class _DeviceConfigScreenState extends State<DeviceConfigScreen>
 
   // -------------------- Tab 2: Sensor & Alerts --------------------
 
+  Widget _buildDistanceInput({
+    required Key fieldKey,
+    required TextEditingController controller,
+    required ValueChanged<double> onValidChanged,
+  }) {
+    return SizedBox(
+      width: 96,
+      child: TextField(
+        key: fieldKey,
+        controller: controller,
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        textAlign: TextAlign.right,
+        decoration: const InputDecoration(
+          isDense: true,
+          contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          suffixText: 'cm',
+          border: OutlineInputBorder(),
+        ),
+        onChanged: (raw) {
+          final parsed = double.tryParse(raw.trim());
+          if (parsed != null && parsed >= 1.1 && parsed <= 400.0) {
+            onValidChanged(double.parse(parsed.toStringAsFixed(1)));
+          }
+        },
+      ),
+    );
+  }
+
   Widget _buildSensorAlertsTab() {
-    final fullCm = _draft.fullCm.clamp(5.0, 25.0);
-    final emptyCm = _draft.emptyCm.clamp(15.0, 80.0);
+    final fullCm = _draft.fullCm.clamp(1.1, 400.0);
+    final emptyCm = _draft.emptyCm.clamp(1.1, 400.0);
+    final fullSliderVal = fullCm.clamp(2.0, 50.0);
+    final emptySliderVal = emptyCm.clamp(5.0, 150.0);
     final periodicMin = (_draft.periodicIntervalS / 60.0).clamp(1.0, 60.0);
 
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         _sectionHeader('HC-SR04 Depth Calibration'),
-        Text('100% Full Distance: ${fullCm.toStringAsFixed(1)} cm'),
+        const Text(
+          'Sliders adjust in 0.5 cm steps (2–50 cm full, 5–150 cm empty). Enter any custom value from 1.1 to 400.0 cm (0.1 cm precision).',
+          style: TextStyle(fontSize: 12, color: Colors.white60),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Text(
+                '100% Full Distance: ${fullCm.toStringAsFixed(1)} cm',
+              ),
+            ),
+            const SizedBox(width: 8),
+            _buildDistanceInput(
+              fieldKey: const Key('full_cm_input'),
+              controller: _fullCmCtrl,
+              onValidChanged: (v) {
+                setState(() => _draft = _draft.copyWith(fullCm: v));
+              },
+            ),
+          ],
+        ),
         Slider(
-          value: fullCm,
-          min: 5.0,
-          max: 25.0,
-          divisions: 40,
-          label: '${fullCm.toStringAsFixed(1)} cm',
+          value: fullSliderVal,
+          min: 2.0,
+          max: 50.0,
+          divisions: 96,
+          label: '${fullSliderVal.toStringAsFixed(1)} cm',
           onChanged: (v) {
+            final snapped = double.parse(v.toStringAsFixed(1));
             setState(() {
               var nextEmpty = emptyCm;
-              if (nextEmpty <= v + 2.0) {
-                nextEmpty = (v + 5.0).clamp(15.0, 80.0);
+              if (nextEmpty <= snapped + 0.5) {
+                nextEmpty = (snapped + 1.0).clamp(5.0, 400.0);
+                _emptyCmCtrl.text = nextEmpty.toStringAsFixed(1);
               }
-              _draft = _draft.copyWith(fullCm: v, emptyCm: nextEmpty);
+              _fullCmCtrl.text = snapped.toStringAsFixed(1);
+              _draft = _draft.copyWith(fullCm: snapped, emptyCm: nextEmpty);
             });
           },
         ),
-        Text('0% Empty Depth: ${emptyCm.toStringAsFixed(1)} cm'),
+        const SizedBox(height: 4),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Text(
+                '0% Empty Depth: ${emptyCm.toStringAsFixed(1)} cm',
+              ),
+            ),
+            const SizedBox(width: 8),
+            _buildDistanceInput(
+              fieldKey: const Key('empty_cm_input'),
+              controller: _emptyCmCtrl,
+              onValidChanged: (v) {
+                setState(() => _draft = _draft.copyWith(emptyCm: v));
+              },
+            ),
+          ],
+        ),
         Slider(
-          value: emptyCm,
-          min: 15.0,
-          max: 80.0,
-          divisions: 65,
-          label: '${emptyCm.toStringAsFixed(1)} cm',
+          value: emptySliderVal,
+          min: 5.0,
+          max: 150.0,
+          divisions: 290,
+          label: '${emptySliderVal.toStringAsFixed(1)} cm',
           onChanged: (v) {
-            if (v > fullCm + 2.0) {
-              setState(() => _draft = _draft.copyWith(emptyCm: v));
+            final snapped = double.parse(v.toStringAsFixed(1));
+            if (snapped > fullCm) {
+              setState(() {
+                _emptyCmCtrl.text = snapped.toStringAsFixed(1);
+                _draft = _draft.copyWith(emptyCm: snapped);
+              });
             }
           },
         ),

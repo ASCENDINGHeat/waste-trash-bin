@@ -9,7 +9,7 @@ All notable changes to **W.A.S.T.E.** (**W**aste **A**utomation and **S**ensing 
 ### Release Assets (`v2.0.0`)
 - **`waste-firmware-v2.0.0-merged.bin`**: All-in-one merged ESP32-S3 (`N16R8`) image (Bootloader + Partition Table + Application) for flashing at offset **`0x0`**.
 - **`waste-firmware-v2.0.0.bin`**: Standalone application partition image for offset **`0x10000`**.
-- **`waste-companion-v2.0.0.apk`**: Android Release APK for the **W.A.S.T.E. Flutter Companion App** (`v2.0.0+4`).
+- **`waste-companion-v2.0.0.apk`**: Android Release APK for the **W.A.S.T.E. Flutter Companion App** (`v2.0.0+5`).
 
 ### Changes & Additions
 
@@ -22,7 +22,8 @@ All notable changes to **W.A.S.T.E.** (**W**aste **A**utomation and **S**ensing 
   - `POST /api/oled/reset`: Erases custom animation partition and restores the default mascot.
   - `POST /api/lid`: Remote actuation command (`{"action":"open"|"close"}`).
   - `POST /api/measure`: Triggers immediate 5-ping median ultrasonic distance measurement.
-  - `POST /api/config`: Updates fill thresholds, periodic ping intervals, and OLED UI display mode.
+  - `POST /api/config`: Updates any subset of the 32 NVS runtime configuration fields with live hot-apply and `reboot_required` reporting.
+  - `POST /api/action`: Triggers remote maintenance and actuation commands (`close_lid`, `servo_test`, `reset_cycles`, `reset_battery_full`, `reboot`, `factory_reset`).
 
 #### 2. Custom `.wbin` (`WGF1`) Animation Subsystem (`main/anim_storage.c`, `main/anim_storage.h`)
 - **1 MB Dedicated Flash Partition (`anim_data`)**: Reserved at offset `0x310000` (subtype `0x99`, 64 KB block aligned & 4 KB sector aligned) in `partitions.csv`.
@@ -46,14 +47,19 @@ All notable changes to **W.A.S.T.E.** (**W**aste **A**utomation and **S**ensing 
 - **Pure-Dart GIF-to-`.wbin` Converter (`WbinEncoder`)**: Decodes user-selected `.gif` files, performs box-area downsampling to $128 \times 64$, applies Atkinson 1-bit error diffusion dithering ($\Delta / 8$), formats into SSD1306 vertical page bytes, and packs 16-byte `WGF1` containers with IEEE 802.3 CRC32 (`0xEDB88320`).
 - **Custom Animation Uploader Modal (`AnimationUploadSheet`)**: Provides local GIF picking, geometric demo generator, live virtual 128x64 OLED canvas preview (`OledCanvasPainter`), frame scrub slider, target FPS control, upload progress bar, and "Reset to Mascot" action.
 - **Dashboard UI Enhancements (`DashboardScreen`)**: Added AppBar launcher button for OLED animations and Tri-Mode status badges (`LAN` green, `Cloud` teal, `BLE` light blue).
-- **Expanded Automated Test Suite (`test/widget_test.dart`)**: 23 unit and widget tests across 8 test groups covering `.wbin` packing, IEEE 802.3 CRC32 verification vectors, Tri-Mode fallback & pinning, multi-device isolation/migration, and upload/connectivity UI flows.
+- **5-Tab Device Configuration Screen (`DeviceConfigScreen`)**: Full 32-field NVS runtime configurator (*Lid & Servo*, *Sensor & Alerts*, *Display & LED*, *Power*, *Network & System*) with partial JSON diffing, BLE `0xFF06` 200-byte batching, live servo angle testing, reboot prompts, LAN lockout guard, and fine `0.5 cm` distance sliders (`2–50 cm` full, `5–150 cm` empty) paired with `1.1–400.0 cm` (`0.1 cm`) custom numeric inputs.
+- **Expanded Automated Test Suite (`test/widget_test.dart`)**: 29 unit and widget tests covering `.wbin` packing, IEEE 802.3 CRC32 verification vectors, Tri-Mode fallback & pinning, multi-device isolation/migration, 32-field config diffing & reboot detection, custom distance inputs, and upload/connectivity UI flows.
 
-#### 6. Onboard `BOOT` (`GPIO 0`) Task & OLED Visual Feedback (`main/net_ble_mqtt.c`, `main/oled_dancing_cat.c`)
+#### 6. Extended 32-Field NVS Configuration, SoftAP Fallback & Hardware Fixes
+- **Unified Runtime Config Engine (`main/app_config.c`)**: Added `app_config_apply_json()` and `app_config_append_to_json()` with live hot-apply across servo angles/speed, PIR enable, ultrasonic samples/settle delay, fill alert thresholds, OLED contrast/flip/invert/sleep, RGB brightness/hold, deep sleep, INA219 shunt/capacity/low-battery threshold, custom device name, MQTT/LAN toggles, custom LAN port, and optional SoftAP fallback (`WASTE-<MAC>`).
+- **WS2812B XTAL RMT Clock Fix (`main/rgb_status.c`)**: Switched RMT TX clock source to `RMT_CLK_SRC_XTAL` so WS2812B LED timing stays rock-solid during APB Dynamic Frequency Scaling (`40 MHz ↔ 240 MHz`).
+
+#### 7. Onboard `BOOT` (`GPIO 0`) Task & OLED Visual Feedback (`main/net_ble_mqtt.c`, `main/oled_dancing_cat.c`)
 - **Dedicated Core 0 FreeRTOS Task (`boot_btn_task`)**: Replaces `esp_timer` polling to eliminate stack-overflow/blocking risks during NVS/Wi-Fi/NimBLE/RMT calls, adding `50 ms` polling and `100 ms` release debounce.
 - **OLED Modal Feedback (`OLED_WARN_BLE_ACTIVE` & Countdown)**: Short press starts BLE advertising and pops `[i] BLE & STATUS` with BLE ID and IP; holding $0.8\text{–}2.9\text{ s}$ displays a live `Reset WiFi: X.Xs` countdown before clearing Wi-Fi NVS at $\ge 3.0\text{ s}$.
 - **NimBLE Connect Fix**: Clears `s_ble_advertising` on `BLE_GAP_EVENT_CONNECT` so repeat `BOOT` presses always resume BLE advertising reliably.
 
-#### 7. Build Manifests & Deterministic Verification Tooling
+#### 8. Build Manifests & Deterministic Verification Tooling
 - **ESP-IDF v6.1 Manifests**: Registered `esp_http_server`, `mdns`, `esp_http_client`, `esp_partition`, `esp_rom` in `main/CMakeLists.txt` and `espressif/mdns` in `main/idf_component.yml`.
 - **Deterministic Node.js Verification Suite (`tools/`)**:
   - `tools/verify_gap_b.mjs`: 4-tier E2E verification suite testing WGF1 binary layout, CRC32 vectors, corner-case rejection, streaming simulation, and static code compliance.
