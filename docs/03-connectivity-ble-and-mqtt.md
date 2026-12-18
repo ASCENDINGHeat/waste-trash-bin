@@ -87,9 +87,18 @@ Built using the `espressif/cjson` managed component:
   ```json
   {"cmd": "measure_now"}
   ```
-- **Remote lid open**:
+- **Remote lid open / close / live servo test**:
   ```json
   {"cmd": "open_lid", "hold_s": 5}
+  {"cmd": "close_lid"}
+  {"cmd": "servo_test", "angle": 120}
+  ```
+- **Maintenance & system actions**:
+  ```json
+  {"cmd": "reset_cycles"}
+  {"cmd": "reset_battery_full"}
+  {"cmd": "reboot"}
+  {"cmd": "factory_reset"}
   ```
 - **Download and flash custom `.wbin` animation from URL**:
   ```json
@@ -99,18 +108,26 @@ Built using the `espressif/cjson` managed component:
   ```json
   {"cmd": "reset_anim"}
   ```
-- **Update calibration thresholds, periodic interval, battery settings, and OLED HUD style (persisted to NVS)**:
+- **Update runtime configuration (partial JSON diffs persisted to NVS via shared `app_config_apply_json()`)**:
+  Any subset of the 32 fields below may be sent over MQTT (`cmd: "configure"`), BLE GATT `0xFF06` (512-byte buffer, automatically batched by the Companion App), or LAN `POST /api/config`:
+
+  | Category | Fields & Valid Ranges | Apply Mode |
+  | :--- | :--- | :--- |
+  | **Lid & Servo** | `servo_open_angle` (`30–180°`), `servo_closed_angle` (`0–90°`), `hold_open_s` (`1–60 s`), `max_stuck_open_s` (`5–120 s`), `pir_enabled` (`bool`), `servo_close_speed` (`fast` / `normal` / `slow`) | Hot-apply |
+  | **Sensor & Alerts** | `full_cm` (`2–300 cm`), `empty_cm` (`> full_cm`), `periodic_interval_s` (`30–86400 s`), `full_alert_pct` (`70–100%`), `near_full_pct` (`50–95%`, `< full_alert_pct`), `settle_delay_ms` (`200–2000 ms`), `ultra_samples` (`3` / `5` / `7`) | Hot-apply |
+  | **OLED & RGB LED** | `oled_sleep_timeout_s` (`0–3600 s`), `oled_ui_mode` (`hud_mascot` / `split_dashboard` / `mascot_only`), `oled_contrast` (`0–255`), `oled_flip_180` (`bool`), `oled_invert` (`bool`), `rgb_enabled` (`bool`), `rgb_brightness_pct` (`0–100%`), `rgb_hold_s` (`1–30 s`) | Hot-apply |
+  | **Power & Battery** | `batt_capacity_mah` (`100–20000 mAh`), `batt_low_pct` (`5–50%`), `deep_sleep_enabled` (`bool`), `deep_sleep_idle_s` (`15–300 s`), `ina219_shunt_mohm` (`10–1000 mΩ`) | Hot-apply (`ina219_shunt_mohm` sets `reboot_required`) |
+  | **Network & System** | `device_name` (sanitized mDNS/HUD name), `mqtt_enabled` (`bool`), `mqtt_uri` (string), `lan_enabled` (`bool`), `lan_port` (`80` or `1024–65535`), `softap_enabled` (`bool`, `WASTE-<MAC>` APSTA fallback) | Sets `reboot_required: true` (MQTT URI/toggle also reconfigures at runtime) |
+
+  Example partial update:
   ```json
   {
     "cmd": "configure",
     "full_cm": 10.0,
     "empty_cm": 30.0,
     "hold_open_s": 3,
-    "periodic_interval_s": 900,
-    "oled_sleep_timeout_s": 60,
-    "oled_ui_mode": "hud_mascot",
-    "batt_capacity_mah": 2400,
-    "batt_low_pct": 15
+    "oled_contrast": 220,
+    "rgb_brightness_pct": 80
   }
   ```
 
@@ -238,16 +255,17 @@ The Flutter Companion App uses mDNS network service discovery to automatically l
 
 ### 6.2 Local LAN HTTP REST Server (`esp_http_server`) Endpoints
 
-The embedded HTTP server operates on port 80 and is launched automatically upon `IP_EVENT_STA_GOT_IP`:
+The embedded HTTP server operates on `lan_port` (default `80`, configurable to `80` or `1024–65535`, toggleable via `lan_enabled`) and is launched automatically upon `IP_EVENT_STA_GOT_IP`. When `softap_enabled` is `true`, the node also brings up a fallback `WIFI_MODE_APSTA` access point (`WASTE-<MAC>`).
 
 | Method | URI Path | Request Payload | Response Schema | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **`GET`** | `/api/status` | None | JSON object | Returns live telemetry, node health, and animation state |
+| **`GET`** | `/api/status` | None | JSON object | Returns live telemetry, node health, animation state, and all 32 NVS config fields (`app_config_append_to_json`) |
 | **`POST`** | `/api/oled/upload` | Raw binary `.wbin` stream | `{"status":"ok","frames":N,"target_fps":F,"crc32":"0x..."}` | Streams `.wbin` into PSRAM, verifies CRC32, and writes to `anim_data` partition |
 | **`POST`** | `/api/oled/reset` | Optional JSON / empty | `{"status":"ok","animation":"default"}` | Erases custom animation from flash; restores compiled mascot |
 | **`POST`** | `/api/lid` | `{"action":"open","hold_s":5}` or `{"action":"close"}` | `{"status":"ok","lid_state":"opening"}` / `{"status":"ok","lid_state":"closing"}` | Triggers FSM remote lid open (with clamped `1..60` s hold) or remote close |
-| **`POST`** | `/api/measure` | Optional JSON / empty | `{"status":"ok","message":"measurement_triggered"}` | Triggers immediate 5-ping median ultrasonic distance measurement |
-| **`POST`** | `/api/config` | JSON config object | `{"status":"ok"}` | Updates fill thresholds, periodic intervals, battery settings, and OLED display modes |
+| **`POST`** | `/api/measure` | Optional JSON / empty | `{"status":"ok","message":"measurement_triggered"}` | Triggers immediate median ultrasonic distance measurement (`ultra_samples` pings) |
+| **`POST`** | `/api/config` | Partial JSON config object | `{"status":"ok","reboot_required":false}` | Validates, persists to NVS, and hot-applies any subset of the 32 config fields (`app_config_apply_json`) |
+| **`POST`** | `/api/action` | `{"action":"servo_test","angle":120}` or `reset_cycles`, `reset_battery_full`, `reboot`, `factory_reset` | `{"status":"ok","action":"..."}` | Executes hardware/maintenance actions (live servo angle preview, counter/SoC resets, deferred reboot, NVS factory reset) |
 
 #### Detailed JSON Schemas
 
@@ -296,19 +314,15 @@ The embedded HTTP server operates on port 80 and is launched automatically upon 
      ```
    - Errors: `400 Bad Request` if magic header is not `"WGF1"`, if frame count exceeds 512, or if CRC32 check fails; `413 Payload Too Large` if size exceeds `524,304` bytes.
 
-3. **`POST /api/config` Request**:
+3. **`POST /api/config` Request & Response**:
+   Accepts any partial subset of the 32 fields listed in § 3.3 and returns:
    ```json
    {
-     "full_cm": 10.0,
-     "empty_cm": 30.0,
-     "hold_open_s": 3,
-     "periodic_interval_s": 900,
-     "oled_sleep_timeout_s": 60,
-     "oled_ui_mode": "hud_mascot",
-     "batt_capacity_mah": 2400,
-     "batt_low_pct": 15
+     "status": "ok",
+     "reboot_required": false
    }
    ```
+   When `reboot_required` is `true` (e.g., `device_name`, `lan_enabled`, `lan_port`, `softap_enabled`, or `ina219_shunt_mohm` changed), the Companion App prompts the user to trigger `POST /api/action` with `{"action":"reboot"}`.
 
 ---
 

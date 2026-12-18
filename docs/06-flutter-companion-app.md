@@ -71,7 +71,7 @@ Used during initial setup, whenever Wi-Fi/MQTT is offline, or when triggered by 
 | **`0xFF03`** | `Read` / `Write` | Read/write MQTT Broker URI (`mqtt://<TOKEN>@mqtt.flespi.io:1883`) | Reads/writes `cfg->mqtt_uri` |
 | **`0xFF04`** | `Write` | Write `[0x01]` to commit NVS & connect Wi-Fi | Calls `app_config_save()` + `wifi_attempt_connect()` |
 | **`0xFF05`** | `Read` / `Notify` | Subscribe to live JSON telemetry over BLE | Pushes `s_latest_telem_json` on every sensor check |
-| **`0xFF06`** | `Write` | Send remote JSON command (`open_lid`, `measure_now`, `configure`, `ble_provision`, `reset_wifi`, `reset_anim`) | Invokes `handle_mqtt_cmd_payload()` directly over BLE |
+| **`0xFF06`** | `Write` | Send remote JSON command (`open_lid`, `close_lid`, `measure_now`, `configure` [auto-batched $\le 200\text{ B}$], `servo_test`, `reset_cycles`, `reset_battery_full`, `reboot`, `factory_reset`, `ble_provision`, `reset_wifi`, `reset_anim`) | Invokes `handle_mqtt_cmd_payload()` directly over BLE (512-byte buffer) |
 | **`0xFF07`** | `Write` / `Write Without Response` | Stream 244-byte `.wbin` animation chunks with live progress tracking | Reassembles stream in PSRAM staging buffer, displays live OLED progress HUD, validates CRC32, and commits to `anim_data` partition |
 
 ### 3.2 MQTT Topics (`smartbin/<device_id>/*`)
@@ -82,7 +82,7 @@ Used during normal Wi-Fi operation (supports wildcard `smartbin/+/telemetry` aut
 | `smartbin/<id>/telemetry` | Subscribe (`QoS 1`) | Updates live gauge, stats cards, and appends to phone history chart |
 | `smartbin/<id>/alert` | Subscribe (`Retained`) | Triggers high-visibility **Bin Full ($\ge 95\%$)** banner |
 | `smartbin/<id>/status` | Subscribe (`Retained`) | Shows real-time node LWT status (`online` / `offline`) |
-| `smartbin/<id>/cmd` | Publish (`QoS 1`) | Sends `open_lid`, `measure_now`, `configure`, `fetch_anim`, `reset_anim`, and `reset_wifi` JSON payloads |
+| `smartbin/<id>/cmd` | Publish (`QoS 1`) | Sends `open_lid`, `close_lid`, `measure_now`, `configure`, `servo_test`, `reset_cycles`, `reset_battery_full`, `reboot`, `factory_reset`, `fetch_anim`, `reset_anim`, and `reset_wifi` JSON payloads |
 
 ### 3.3 Local LAN HTTP REST & mDNS Protocol
 When the mobile device is on the same local Wi-Fi subnet as the W.A.S.T.E. receptacle, `WasteConnectionService` routes operations through the embedded HTTP server:
@@ -95,7 +95,8 @@ When the mobile device is on the same local Wi-Fi subnet as the W.A.S.T.E. recep
 | **`/api/oled/reset`** | `POST` | Restores default Hololive Risu / Dancing Cat mascot animation |
 | **`/api/lid`** | `POST` | Actuates lid servo: `{"action":"open"}` or `{"action":"close"}` |
 | **`/api/measure`** | `POST` | Triggers immediate ultrasonic measurement ping |
-| **`/api/config`** | `POST` | Calibrates bin depths and OLED HUD display mode |
+| **`/api/config`** | `POST` | Sends partial JSON config diffs (`WasteBinConfig.diffFields`) and handles `reboot_required` prompts |
+| **`/api/action`** | `POST` | Executes `servo_test`, `reset_cycles`, `reset_battery_full`, `reboot`, and `factory_reset` |
 
 ---
 
@@ -194,21 +195,33 @@ companion_app/
 ├── android/
 │   └── app/src/main/AndroidManifest.xml      # BLE (Android 12+ BLUETOOTH_SCAN/CONNECT) & Internet permissions
 ├── lib/
+│   ├── lib.dart                              # Barrel exports for models, services, screens & sheets
 │   ├── main.dart                             # App entrypoint & W.A.S.T.E. Dark Material 3 theme
 │   ├── models/
-│   │   ├── telemetry.dart                    # WasteTelemetry & WasteBinConfig models (with oled_ui_mode)
+│   │   ├── telemetry.dart                    # WasteTelemetry & 32-field WasteBinConfig (diffing + reboot detection)
 │   │   └── device_session.dart               # WasteDeviceSession, TransportMode & TransportPreference
 │   ├── services/
-│   │   ├── waste_connection_service.dart     # Multi-Device Tri-Mode Router (LAN -> MQTT -> BLE)
+│   │   ├── waste_connection_service.dart     # Multi-Device Tri-Mode Router (LAN -> MQTT -> BLE), partial config diffing & /api/action
 │   │   └── wbin_encoder.dart                 # Pure-Dart GIF decoder, Atkinson ditherer, WGF1 packing & CRC32
-│   └── screens/
-│       ├── dashboard_screen.dart             # Main fill gauge, telemetry cards, trend chart & custom anim launcher
+│   ├── screens/
+│   │   ├── main_screen.dart                  # Multi-device dashboard, bin cards & navigation shell
+│   │   ├── device_config_screen.dart         # Full-screen 5-tab DeviceConfigScreen (Lid/Servo, Sensor/Alerts, Display/LED, Power/Sleep, Network/System)
+│   │   ├── notification_screen.dart          # Alert history & bin-full notifications
+│   │   └── settings_screen.dart              # Global app settings & transport defaults
+│   └── sheets/
+│       ├── device_sheet.dart                 # Per-device telemetry sheet, lid/measure actions, battery card & trend chart
 │       ├── animation_upload_sheet.dart       # Virtual OLED preview canvas, frame scrubbing & upload modal
 │       ├── ble_provision_sheet.dart          # Connection Selector, LAN HTTP setup, BLE scanner & NVS provisioning
-│       └── calibration_sheet.dart            # Ultrasonic depth (10-30cm), timer & OLED HUD idle selector
+│       └── calibration_sheet.dart            # Legacy quick-calibration sheet
 └── test/
-    └── widget_test.dart                      # Comprehensive automated test suite (23 tests across 8 groups)
+    └── widget_test.dart                      # Automated unit & widget test suite (30 tests)
 ```
+
+### Extended Device Configuration UI (`DeviceConfigScreen`)
+Launched from `DeviceScreen`'s **Calibrate** button, [`DeviceConfigScreen`](../companion_app/lib/screens/device_config_screen.dart) exposes all 32 firmware NVS parameters and hardware actions across 5 tabs (**Lid & Servo**, **Sensor & Alerts**, **Display & LED**, **Power & Sleep**, **Network & System**):
+- **Partial JSON Diffing & BLE Batching**: Only modified fields (`WasteBinConfig.diffFields`) are transmitted on Save; BLE `0xFF06` writes are automatically split into $\le 200$-byte JSON chunks.
+- **Sticky Save / Discard Bar**: Tracks dirty-field count with one-tap Discard or Save.
+- **Safety Guards & Live Hardware Actions**: Includes live `servo_test` angle preview buttons, LAN lockout confirmation when disabling `lan_enabled` over an active LAN link, double-confirm `factory_reset`, and an automatic Reboot prompt whenever `reboot_required` is returned.
 
 ---
 
@@ -236,10 +249,10 @@ flutter build apk --release
 
 ## 8. Automated Test Suite (`test/widget_test.dart`)
 
-The test suite in `companion_app/test/widget_test.dart` contains **23 automated tests across 8 test groups**:
+The test suite in `companion_app/test/widget_test.dart` contains **30 automated unit and widget tests**:
 
 1. **Group 1 — Model Parsing & Validation**: Tests `WasteTelemetry.fromJson` field extraction and boundary clamping ($0\dots 100\%$, $10\dots 30\text{ cm}$).
-2. **Group 2 — Configuration Serialization**: Tests `WasteBinConfig` serialization including `oled_sleep_timeout_s` and `oled_ui_mode`.
+2. **Group 2 — Extended Configuration Serialization & Diffing**: Tests 32-field `WasteBinConfig` `fromStatusJson()`, `copyWith()`, partial `diffFields()`, `requiresRebootComparedTo()`, and `/api/action` LAN/MQTT routing.
 3. **Group 3 — Telemetry History Persistence**: Validates 500-event FIFO eviction in `SharedPreferences`.
 4. **Group 4 — UI Widget Rendering**: Tests dashboard gauge, alert banners, and telemetry metric cards.
 5. **Group 5 — `.wbin` (`WGF1`) Container & IEEE 802.3 CRC32 Tests**:

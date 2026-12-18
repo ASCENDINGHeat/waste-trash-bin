@@ -11,6 +11,7 @@ import 'package:waste_companion/models/telemetry.dart';
 import 'package:waste_companion/services/waste_connection_service.dart';
 import 'package:waste_companion/services/wbin_encoder.dart';
 import 'package:waste_companion/sheets/animation_upload_sheet.dart';
+import 'package:waste_companion/sheets/device_sheet.dart';
 
 void main() {
   group('WasteTelemetry Model & Battery Parity Tests', () {
