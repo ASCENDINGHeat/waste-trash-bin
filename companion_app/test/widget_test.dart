@@ -812,12 +812,9 @@ void main() {
       );
       expect(find.textContaining('INA219 Battery'), findsOneWidget);
 
-      // Scroll back up to tap Calibrate -> launches full-screen DeviceConfigScreen
-      await tester.scrollUntilVisible(
-        find.text('Calibrate'),
-        -200,
-        scrollable: listFinder.first,
-      );
+      // Scroll back up so Calibrate is in viewport, then tap -> launches DeviceConfigScreen
+      await tester.ensureVisible(find.text('Calibrate'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Calibrate'));
       await tester.pumpAndSettle();
       expect(find.text('Device Configuration'), findsOneWidget);

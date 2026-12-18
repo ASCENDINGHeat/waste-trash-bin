@@ -106,7 +106,7 @@
 | **GIF-to-OLED C Header Converters (Node.js & Python Atkinson Dither)** | **Implemented** | [`gif_to_oled.mjs`](../tools/gif_to_oled.mjs), [`gif_to_oled.py`](../tools/gif_to_oled.py) | [02-functional-specification.md](./02-functional-specification.md), [05-esp-idf-v6.1-guide.md](./05-esp-idf-v6.1-guide.md) |
 | **Path-Filtered Multi-Branch CI (`dev`, `staging`, `main` for Firmware & App)** | **Implemented** | [`build.yml`](../.github/workflows/build.yml), [`build-app.yml`](../.github/workflows/build-app.yml) | [05-esp-idf-v6.1-guide.md](./05-esp-idf-v6.1-guide.md) (§ 4) |
 | **Tag-Triggered GitHub Releases & Staging Pre-Releases (`.bin` + `.apk`)** | **Implemented** | [`release.yml`](../.github/workflows/release.yml) | [05-esp-idf-v6.1-guide.md](./05-esp-idf-v6.1-guide.md) (§ 3–4) |
-| **Automated Companion App Unit & Widget Test Suite (30 Tests)** | **Implemented** | [`widget_test.dart`](../companion_app/test/widget_test.dart) | [06-flutter-companion-app.md](./06-flutter-companion-app.md) (§ 8) |
+| **Automated Companion App Unit & Widget Test Suite (29 Tests)** | **Implemented** | [`widget_test.dart`](../companion_app/test/widget_test.dart) | [06-flutter-companion-app.md](./06-flutter-companion-app.md) (§ 8) |
 | **Deterministic Gap B E2E Verification Suite (Node.js)** | **Implemented** | [`verify_gap_b.mjs`](../tools/verify_gap_b.mjs), [`verify_partitions.mjs`](../tools/verify_partitions.mjs) | [05-esp-idf-v6.1-guide.md](./05-esp-idf-v6.1-guide.md) |
 
 ---

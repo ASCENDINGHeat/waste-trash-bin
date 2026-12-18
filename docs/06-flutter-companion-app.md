@@ -214,7 +214,7 @@ companion_app/
 │       ├── ble_provision_sheet.dart          # Connection Selector, LAN HTTP setup, BLE scanner & NVS provisioning
 │       └── calibration_sheet.dart            # Legacy quick-calibration sheet
 └── test/
-    └── widget_test.dart                      # Automated unit & widget test suite (30 tests)
+    └── widget_test.dart                      # Automated unit & widget test suite (29 tests)
 ```
 
 ### Extended Device Configuration UI (`DeviceConfigScreen`)
@@ -249,7 +249,7 @@ flutter build apk --release
 
 ## 8. Automated Test Suite (`test/widget_test.dart`)
 
-The test suite in `companion_app/test/widget_test.dart` contains **30 automated unit and widget tests**:
+The test suite in `companion_app/test/widget_test.dart` contains **29 automated unit and widget tests**:
 
 1. **Group 1 — Model Parsing & Validation**: Tests `WasteTelemetry.fromJson` field extraction and boundary clamping ($0\dots 100\%$, $10\dots 30\text{ cm}$).
 2. **Group 2 — Extended Configuration Serialization & Diffing**: Tests 32-field `WasteBinConfig` `fromStatusJson()`, `copyWith()`, partial `diffFields()`, `requiresRebootComparedTo()`, and `/api/action` LAN/MQTT routing.
