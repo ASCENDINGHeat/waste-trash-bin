@@ -74,6 +74,9 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml
+          flutter create --platforms=android --org com.ascendingheat.waste --project-name waste_companion .
+          cp /tmp/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           node scripts/configure_android_signing.mjs --require-signing
           flutter pub get
           flutter analyze
