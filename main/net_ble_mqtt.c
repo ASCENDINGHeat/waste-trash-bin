@@ -1,6 +1,8 @@
 #include "net_ble_mqtt.h"
 #include "rgb_status.h"
 #include "oled_dancing_cat.h"
+#include "battery_ina219.h"
+#include "trash_bin_fsm.h"
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
@@ -9,6 +11,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "esp_system.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -68,6 +71,33 @@ static char s_topic_cmd[64];
 static net_cmd_callbacks_t s_cmd_cbs = {0};
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static esp_timer_handle_t s_wifi_retry_timer = NULL;
+static esp_timer_handle_t s_reboot_timer = NULL;
+
+static void reboot_timer_cb(void *arg)
+{
+    (void)arg;
+    ESP_LOGW(TAG, "Executing scheduled reboot...");
+    esp_restart();
+}
+
+void net_ble_mqtt_schedule_reboot(uint32_t delay_ms)
+{
+    if (delay_ms < 200U) {
+        delay_ms = 200U;
+    }
+    if (s_reboot_timer == NULL) {
+        const esp_timer_create_args_t args = {
+            .callback = &reboot_timer_cb,
+            .name = "sched_reboot",
+        };
+        if (esp_timer_create(&args, &s_reboot_timer) != ESP_OK) {
+            esp_restart();
+            return;
+        }
+    }
+    esp_timer_stop(s_reboot_timer);
+    esp_timer_start_once(s_reboot_timer, (uint64_t)delay_ms * 1000ULL);
+}
 
 static bool s_wifi_connected = false;
 static bool s_mqtt_connected = false;
@@ -133,8 +163,11 @@ static void wifi_attempt_connect(void);
 
 static void hud_sync_net(void)
 {
+    smartbin_config_t cfg_snap;
+    app_config_get_snapshot(&cfg_snap);
+    const char *display_id = (cfg_snap.device_name[0] != '\0') ? cfg_snap.device_name : s_device_id;
     oled_hud_set_network_state(
-        s_device_id,
+        display_id,
         s_wifi_connected,
         s_mqtt_connected,
         s_ble_advertising || (s_ble_conn_handle != BLE_HS_CONN_HANDLE_NONE),
@@ -456,6 +489,25 @@ static void handle_mqtt_cmd_payload(const char *data, int len)
             if (s_cmd_cbs.on_open_lid != NULL) {
                 s_cmd_cbs.on_open_lid(hold_s);
             }
+        } else if (strcmp(cmd, "close_lid") == 0) {
+            trash_bin_fsm_trigger_remote_close();
+        } else if (strcmp(cmd, "servo_test") == 0) {
+            const cJSON *angle_item = cJSON_GetObjectItemCaseSensitive(root, "angle");
+            if (cJSON_IsNumber(angle_item) && angle_item->valueint >= 0 && angle_item->valueint <= 180) {
+                trash_bin_fsm_trigger_servo_test((uint8_t)angle_item->valueint);
+            }
+        } else if (strcmp(cmd, "reset_cycles") == 0) {
+            app_config_reset_cycles(app_config_get());
+            ESP_LOGI(TAG, "Remote command reset open_cycles to 0");
+        } else if (strcmp(cmd, "reset_battery_full") == 0) {
+            battery_ina219_reset_full();
+        } else if (strcmp(cmd, "reboot") == 0) {
+            ESP_LOGW(TAG, "Remote command triggered device reboot");
+            net_ble_mqtt_schedule_reboot(800);
+        } else if (strcmp(cmd, "factory_reset") == 0) {
+            ESP_LOGW(TAG, "Remote command triggered NVS factory reset + reboot");
+            app_config_factory_reset();
+            net_ble_mqtt_schedule_reboot(800);
         } else if (strcmp(cmd, "ble_provision") == 0) {
             ESP_LOGI(TAG, "Remote command activated BLE provisioning advertising");
             ble_start_advertising();
@@ -469,62 +521,21 @@ static void handle_mqtt_cmd_payload(const char *data, int len)
             oled_hud_show_warning(OLED_WARN_WIFI_RESET, "NVS WiFi cleared", "BLE Setup Active", 4000);
             ESP_LOGW(TAG, "Wi-Fi credentials cleared via remote command; BLE provisioning active");
         } else if (strcmp(cmd, "configure") == 0) {
-            smartbin_config_t *cfg = app_config_get();
-            const cJSON *full_cm = cJSON_GetObjectItemCaseSensitive(root, "full_cm");
-            const cJSON *empty_cm = cJSON_GetObjectItemCaseSensitive(root, "empty_cm");
-            const cJSON *hold_open = cJSON_GetObjectItemCaseSensitive(root, "hold_open_s");
-            const cJSON *per_s = cJSON_GetObjectItemCaseSensitive(root, "periodic_interval_s");
-            const cJSON *oled_s = cJSON_GetObjectItemCaseSensitive(root, "oled_sleep_timeout_s");
-            const cJSON *ui_mode = cJSON_GetObjectItemCaseSensitive(root, "oled_ui_mode");
-            const cJSON *batt_cap = cJSON_GetObjectItemCaseSensitive(root, "batt_capacity_mah");
-            const cJSON *batt_low = cJSON_GetObjectItemCaseSensitive(root, "batt_low_pct");
-
-            float new_full = cfg->full_dist_cm;
-            float new_empty = cfg->empty_dist_cm;
-            bool full_ok = cJSON_IsNumber(full_cm) && full_cm->valuedouble > 1.0 && full_cm->valuedouble < 400.0;
-            bool empty_ok = cJSON_IsNumber(empty_cm) && empty_cm->valuedouble > 1.0 && empty_cm->valuedouble < 400.0;
-            if (full_ok) {
-                new_full = (float)full_cm->valuedouble;
-            }
-            if (empty_ok) {
-                new_empty = (float)empty_cm->valuedouble;
-            }
-            if (new_full < new_empty) {
-                cfg->full_dist_cm = new_full;
-                cfg->empty_dist_cm = new_empty;
-            } else if (full_ok || empty_ok) {
-                ESP_LOGW(TAG, "Ignoring invalid calibration: full_cm (%.1f) must be < empty_cm (%.1f)",
-                         new_full, new_empty);
-            }
-            if (cJSON_IsNumber(hold_open) && hold_open->valueint >= 1 && hold_open->valueint <= 60) {
-                cfg->hold_open_s = (uint8_t)hold_open->valueint;
-            }
-            if (cJSON_IsNumber(per_s) && per_s->valueint >= 30) {
-                cfg->periodic_interval_s = (uint32_t)per_s->valueint;
-            }
-            if (cJSON_IsNumber(oled_s) && oled_s->valueint >= 0) {
-                cfg->oled_sleep_timeout_s = (uint32_t)oled_s->valueint;
-                oled_dancing_cat_set_sleep_timeout(cfg->oled_sleep_timeout_s);
-            }
-            if (cJSON_IsNumber(batt_cap) && batt_cap->valueint >= 100 && batt_cap->valueint <= 20000) {
-                cfg->batt_capacity_mah = (uint16_t)batt_cap->valueint;
-            }
-            if (cJSON_IsNumber(batt_low) && batt_low->valueint >= 5 && batt_low->valueint <= 50) {
-                cfg->batt_low_pct = (uint8_t)batt_low->valueint;
-            }
-            if (cJSON_IsString(ui_mode) && ui_mode->valuestring != NULL) {
-                if (strcmp(ui_mode->valuestring, "split_dashboard") == 0) {
-                    cfg->oled_ui_mode = (uint8_t)OLED_UI_MODE_SPLIT_DASHBOARD;
-                } else if (strcmp(ui_mode->valuestring, "mascot_only") == 0) {
-                    cfg->oled_ui_mode = (uint8_t)OLED_UI_MODE_MASCOT_ONLY;
-                } else {
-                    cfg->oled_ui_mode = (uint8_t)OLED_UI_MODE_HUD_MASCOT;
+            smartbin_config_apply_result_t res;
+            esp_err_t apply_err = app_config_apply_json(root, &res);
+            if (apply_err == ESP_OK) {
+                smartbin_config_t cfg_snap;
+                app_config_get_snapshot(&cfg_snap);
+                if (s_cmd_cbs.on_config_updated != NULL) {
+                    s_cmd_cbs.on_config_updated(&cfg_snap);
                 }
-                oled_hud_set_ui_mode((oled_ui_mode_t)cfg->oled_ui_mode);
-            }
-            app_config_save(cfg);
-            if (s_cmd_cbs.on_config_updated != NULL) {
-                s_cmd_cbs.on_config_updated(cfg);
+                if (res.update_mqtt) {
+                    net_ble_mqtt_reconfigure_mqtt();
+                }
+                hud_sync_net();
+            } else {
+                ESP_LOGW(TAG, "Remote configure rejected: %s",
+                         res.error_code != NULL ? res.error_code : esp_err_to_name(apply_err));
             }
         } else if (strcmp(cmd, "fetch_anim") == 0) {
             const cJSON *url_item = cJSON_GetObjectItemCaseSensitive(root, "url");
@@ -599,19 +610,23 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
 
 static void mqtt_start_or_reconfigure(void)
 {
-    smartbin_config_t *cfg = app_config_get();
-    if (strlen(cfg->mqtt_uri) == 0) {
-        return;
-    }
+    smartbin_config_t cfg_snap;
+    app_config_get_snapshot(&cfg_snap);
 
     if (s_mqtt_client != NULL) {
         esp_mqtt_client_stop(s_mqtt_client);
         esp_mqtt_client_destroy(s_mqtt_client);
         s_mqtt_client = NULL;
+        s_mqtt_connected = false;
+    }
+
+    if (!cfg_snap.mqtt_enabled || strlen(cfg_snap.mqtt_uri) == 0 || !s_wifi_connected) {
+        hud_sync_net();
+        return;
     }
 
     esp_mqtt_client_config_t mqtt_cfg = {
-        .broker.address.uri = cfg->mqtt_uri,
+        .broker.address.uri = cfg_snap.mqtt_uri,
         .session.last_will = {
             .topic = s_topic_status,
             .msg = "offline",
@@ -626,6 +641,11 @@ static void mqtt_start_or_reconfigure(void)
         esp_mqtt_client_register_event(s_mqtt_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
         esp_mqtt_client_start(s_mqtt_client);
     }
+}
+
+void net_ble_mqtt_reconfigure_mqtt(void)
+{
+    mqtt_start_or_reconfigure();
 }
 
 /* ---------------- NimBLE GATT Provisioning & Live Telemetry ---------------- */
@@ -675,8 +695,8 @@ static int gatt_chr_access_cb(uint16_t conn_handle, uint16_t attr_handle,
             s_wifi_retry_count = 0;
             wifi_attempt_connect();
             return 0;
-        } else if (uuid16 == 0xFF06 && om_len > 0 && om_len < 256) {
-            char cmd_buf[256] = {0};
+        } else if (uuid16 == 0xFF06 && om_len > 0 && om_len < 512) {
+            char cmd_buf[512] = {0};
             uint16_t copied = 0;
             ble_hs_mbuf_to_flat(ctxt->om, cmd_buf, sizeof(cmd_buf) - 1, &copied);
             ESP_LOGI(TAG, "BLE GATT received remote command JSON: %s", cmd_buf);
@@ -1099,8 +1119,10 @@ static void wifi_ip_event_handler(void *arg, esp_event_base_t event_base,
         s_wifi_connected = false;
         s_mqtt_connected = false;
 
-        /* Stop local LAN HTTP server and mDNS service while disconnected */
-        lan_server_stop();
+        /* Stop local LAN HTTP server and mDNS service while disconnected (unless SoftAP is active) */
+        if (!app_config_get()->softap_enabled) {
+            lan_server_stop();
+        }
 
         if (strlen(app_config_get()->wifi_ssid) > 0 && s_wifi_retry_count < WIFI_MAX_RETRY) {
             s_wifi_retry_count++;
@@ -1204,10 +1226,16 @@ esp_err_t net_ble_mqtt_init(const net_cmd_callbacks_t *cbs)
         0
     );
 
-    /* Initialize TCP/IP stack and Wi-Fi STA */
+    /* Initialize TCP/IP stack and Wi-Fi STA (plus optional fallback SoftAP) */
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
+
+    smartbin_config_t init_cfg;
+    app_config_get_snapshot(&init_cfg);
+    if (init_cfg.softap_enabled) {
+        esp_netif_create_default_wifi_ap();
+    }
 
     wifi_init_config_t wifi_init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&wifi_init_cfg));
@@ -1215,8 +1243,24 @@ esp_err_t net_ble_mqtt_init(const net_cmd_callbacks_t *cbs)
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_ip_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_ip_event_handler, NULL));
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    if (init_cfg.softap_enabled) {
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+        wifi_config_t ap_cfg = {0};
+        snprintf((char *)ap_cfg.ap.ssid, sizeof(ap_cfg.ap.ssid), "WASTE-%02X%02X%02X", mac[3], mac[4], mac[5]);
+        ap_cfg.ap.ssid_len = (uint8_t)strlen((char *)ap_cfg.ap.ssid);
+        ap_cfg.ap.channel = 1;
+        ap_cfg.ap.max_connection = 4;
+        ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+        ESP_LOGI(TAG, "Fallback SoftAP enabled: SSID='%s' (IP 192.168.4.1)", (char *)ap_cfg.ap.ssid);
+    } else {
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    }
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    if (init_cfg.softap_enabled && init_cfg.lan_enabled) {
+        lan_server_start();
+    }
 
     /* Initialize NimBLE stack for initial setup & Wi-Fi failover */
     ESP_ERROR_CHECK(nimble_port_init());

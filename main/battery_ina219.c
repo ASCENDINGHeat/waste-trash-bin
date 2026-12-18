@@ -95,6 +95,9 @@ static battery_status_t s_status = {
 
 static uint16_t s_capacity_mah = 2400;
 static uint8_t s_low_pct = 15;
+static uint16_t s_shunt_mohm = (CONFIG_SMARTBIN_INA219_SHUNT_MOHM > 0)
+                                   ? (uint16_t)CONFIG_SMARTBIN_INA219_SHUNT_MOHM
+                                   : 100U;
 static float s_remaining_mah = 2400.0f;
 static float s_filtered_v = 3.70f;
 static bool s_soc_seeded = false;
@@ -213,8 +216,7 @@ static esp_err_t ina219_read_sample(float *out_vbat_v, float *out_curr_ma, float
 
     if (ovf) {
         /* Math overflow (OVF=1): CURRENT/POWER registers are invalid; derive from shunt voltage */
-        uint32_t shunt_mohm = (CONFIG_SMARTBIN_INA219_SHUNT_MOHM > 0)
-                              ? (uint32_t)CONFIG_SMARTBIN_INA219_SHUNT_MOHM : 100U;
+        uint32_t shunt_mohm = (s_shunt_mohm >= 10U) ? (uint32_t)s_shunt_mohm : 100U;
         float fallback_curr_ma = (shunt_mv * 1000.0f) / (float)shunt_mohm;
         *out_curr_ma = fallback_curr_ma;
         *out_pwr_mw = fabsf(fallback_curr_ma) * (*out_vbat_v);
@@ -382,7 +384,7 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
 
     /* 3. Attach device and configure registers (try 100 kHz, then 50 kHz fallback) */
     const uint32_t speeds[2] = { INA219_I2C_FREQ_HZ, INA219_I2C_FALLBACK_FREQ_HZ };
-    uint16_t cal_val = ina219_compute_calibration((uint32_t)CONFIG_SMARTBIN_INA219_SHUNT_MOHM);
+    uint16_t cal_val = ina219_compute_calibration((uint32_t)s_shunt_mohm);
     esp_err_t setup_err = ESP_FAIL;
 
     for (size_t s = 0; s < 2; s++) {
@@ -491,7 +493,7 @@ static bool ina219_probe_and_init(bool allow_diag_scan)
         oled_hud_set_battery_state(true, soc_pct, init_v, charging, low_batt);
 
         ESP_LOGI(TAG, "INA219 @ 0x%02X (%" PRIu32 " Hz, R=%d mOhm, cal=%" PRIu16 ") | Init: %.2fV, %.1fmA, SoC=%u%% (%u mAh)",
-                 (unsigned)detected_addr, s_ina_freq_hz, CONFIG_SMARTBIN_INA219_SHUNT_MOHM,
+                 (unsigned)detected_addr, s_ina_freq_hz, (unsigned)s_shunt_mohm,
                  cal_val, init_v, init_curr, (unsigned)soc_pct, (unsigned)capacity_mah);
     } else {
         taskENTER_CRITICAL(&s_batt_mux);
@@ -559,7 +561,7 @@ static void battery_monitor_task(void *arg)
                 ESP_LOGW(TAG, "INA219 @ 0x%02X read failed %dx (%s) — resetting I2C bus & reconfiguring",
                          (unsigned)s_ina_addr, consec_errors, esp_err_to_name(err));
                 (void)smartbin_i2c_bus_reset();
-                uint16_t cal_val = ina219_compute_calibration((uint32_t)CONFIG_SMARTBIN_INA219_SHUNT_MOHM);
+                uint16_t cal_val = ina219_compute_calibration((uint32_t)s_shunt_mohm);
                 (void)ina219_configure_registers(cal_val);
             } else if (consec_errors >= INA219_ERR_DETACH_THRESH) {
                 ESP_LOGW(TAG, "INA219 @ 0x%02X lost (%dx errors: %s) — detaching; will re-probe every %d s",
@@ -732,6 +734,34 @@ void battery_ina219_update_config(uint16_t capacity_mah, uint8_t low_pct)
 
     ESP_LOGI(TAG, "Updated battery config: capacity=%u mAh, low_threshold=%u%%",
              (unsigned)capacity_mah, (unsigned)low_pct);
+}
+
+void battery_ina219_set_shunt_mohm(uint16_t shunt_mohm)
+{
+    if (shunt_mohm < 10U || shunt_mohm > 1000U) {
+        shunt_mohm = 100U;
+    }
+    taskENTER_CRITICAL(&s_batt_mux);
+    s_shunt_mohm = shunt_mohm;
+    taskEXIT_CRITICAL(&s_batt_mux);
+}
+
+void battery_ina219_reset_full(void)
+{
+    taskENTER_CRITICAL(&s_batt_mux);
+    s_remaining_mah = (float)s_capacity_mah;
+    s_soc_seeded = true;
+    s_status.soc_pct = 100;
+    s_status.low_battery = false;
+    bool present = s_status.present;
+    float v = s_status.voltage_v;
+    bool chg = s_status.charging;
+    taskEXIT_CRITICAL(&s_batt_mux);
+
+    if (present) {
+        oled_hud_set_battery_state(true, 100, v, chg, false);
+    }
+    ESP_LOGI(TAG, "Battery coulomb counter reset to 100%% (%u mAh)", (unsigned)s_capacity_mah);
 }
 
 void battery_ina219_power_down(void)

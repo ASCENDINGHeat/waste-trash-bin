@@ -258,6 +258,143 @@ void main() {
 
       service.dispose();
     });
+
+    test('WasteBinConfig parses extended fields, computes partial diffs & reboot detection',
+        () {
+      final parsed = WasteBinConfig.fromStatusJson({
+        'full_cm': 8.5,
+        'empty_cm': 34.0,
+        'servo_open_angle': 155,
+        'servo_closed_angle': 10,
+        'hold_open_s': 6,
+        'max_stuck_open_s': 45,
+        'pir_enabled': false,
+        'servo_close_speed': 'slow',
+        'oled_contrast': 128,
+        'oled_flip_180': true,
+        'oled_invert': true,
+        'rgb_enabled': false,
+        'rgb_brightness_pct': 40,
+        'rgb_hold_s': 8,
+        'full_alert_pct': 90,
+        'near_full_pct': 75,
+        'settle_delay_ms': 600,
+        'ultra_samples': 7,
+        'deep_sleep_enabled': true,
+        'deep_sleep_idle_s': 60,
+        'ina219_shunt_mohm': 50,
+        'device_name': 'kitchen-bin',
+        'mqtt_enabled': false,
+        'mqtt_uri': 'mqtt://192.168.1.10:1883',
+        'lan_enabled': true,
+        'lan_port': 8080,
+        'softap_enabled': true,
+      });
+
+      expect(parsed.servoOpenAngle, 155);
+      expect(parsed.servoClosedAngle, 10);
+      expect(parsed.pirEnabled, isFalse);
+      expect(parsed.servoCloseSpeed, 'slow');
+      expect(parsed.oledContrast, 128);
+      expect(parsed.oledFlip180, isTrue);
+      expect(parsed.oledInvert, isTrue);
+      expect(parsed.rgbEnabled, isFalse);
+      expect(parsed.rgbBrightnessPct, 40);
+      expect(parsed.fullAlertPct, 90);
+      expect(parsed.nearFullPct, 75);
+      expect(parsed.settleDelayMs, 600);
+      expect(parsed.ultraSamples, 7);
+      expect(parsed.deepSleepEnabled, isTrue);
+      expect(parsed.deepSleepIdleS, 60);
+      expect(parsed.ina219ShuntMohm, 50);
+      expect(parsed.deviceName, 'kitchen-bin');
+      expect(parsed.mqttEnabled, isFalse);
+      expect(parsed.lanPort, 8080);
+      expect(parsed.softapEnabled, isTrue);
+
+      final hotOnly = parsed.copyWith(oledContrast: 200, rgbHoldS: 10);
+      final hotDiff = hotOnly.diffFields(parsed);
+      expect(hotDiff.keys, unorderedEquals(['oled_contrast', 'rgb_hold_s']));
+      expect(hotOnly.requiresRebootComparedTo(parsed), isFalse);
+
+      final rebootEdit = parsed.copyWith(deviceName: 'office-bin');
+      expect(rebootEdit.requiresRebootComparedTo(parsed), isTrue);
+      expect(
+        rebootEdit.diffCommandJson(parsed),
+        {'cmd': 'configure', 'device_name': 'office-bin'},
+      );
+    });
+
+    test('updateBinConfigDiff sends partial diff, reads reboot_required, and routes /api/action',
+        () async {
+      final actions = <Map<String, dynamic>>[];
+      Map<String, dynamic>? lastConfigBody;
+
+      final mockClient = MockClient((req) async {
+        if (req.method == 'GET' && req.url.path == '/api/status') {
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'device_id': 'smartbin_s3_aabbcc',
+              'fill_percent': 20,
+              'distance_cm': 26.0,
+              'full_cm': 10.0,
+              'empty_cm': 30.0,
+              'oled_contrast': 207,
+              'ina219_shunt_mohm': 100,
+            }),
+            200,
+          );
+        }
+        if (req.method == 'POST' && req.url.path == '/api/config') {
+          lastConfigBody = jsonDecode(req.body) as Map<String, dynamic>;
+          final needsReboot = lastConfigBody!.containsKey('ina219_shunt_mohm');
+          return http.Response(
+            jsonEncode({'status': 'ok', 'reboot_required': needsReboot}),
+            200,
+          );
+        }
+        if (req.method == 'POST' && req.url.path == '/api/action') {
+          actions.add(jsonDecode(req.body) as Map<String, dynamic>);
+          return http.Response(jsonEncode({'status': 'ok'}), 200);
+        }
+        return http.Response(jsonEncode({'status': 'ok'}), 200);
+      });
+
+      final service = WasteConnectionService(httpClient: mockClient);
+      expect(await service.connectLan(host: '192.168.1.99', port: 80), isTrue);
+
+      final hotRes = await service.updateBinConfigDiff(
+        service.binConfig.copyWith(oledContrast: 150),
+      );
+      expect(hotRes.ok, isTrue);
+      expect(hotRes.rebootRequired, isFalse);
+      expect(lastConfigBody, {'cmd': 'configure', 'oled_contrast': 150});
+
+      final rebootRes = await service.updateBinConfigDiff(
+        service.binConfig.copyWith(ina219ShuntMohm: 50),
+      );
+      expect(rebootRes.ok, isTrue);
+      expect(rebootRes.rebootRequired, isTrue);
+      expect(lastConfigBody, {'cmd': 'configure', 'ina219_shunt_mohm': 50});
+
+      expect(await service.testServoAngle(140), isTrue);
+      expect(await service.resetOpenCycles(), isTrue);
+      expect(await service.resetBatteryFull(), isTrue);
+      expect(await service.rebootDevice(), isTrue);
+      expect(await service.factoryResetDevice(), isTrue);
+
+      expect(actions.map((a) => a['action']).toList(), [
+        'servo_test',
+        'reset_cycles',
+        'reset_battery_full',
+        'reboot',
+        'factory_reset',
+      ]);
+      expect(actions.first['angle'], 140);
+
+      service.dispose();
+    });
   });
 
   group('.wbin (WGF1) Container & IEEE 802.3 CRC32 Tests', () {
@@ -616,7 +753,7 @@ void main() {
 
   group('Multi-Device UI, DeviceScreen & Sheet Integration Tests', () {
     testWidgets(
-        'Renders MainPage, opens DeviceScreen with full-bin alert & battery card, and launches CalibrationSheet',
+        'Renders MainPage, opens DeviceScreen with full-bin alert & battery card, and launches DeviceConfigScreen',
         (WidgetTester tester) async {
       SharedPreferences.setMockInitialValues({
         'waste_telemetry_history_v1': [
@@ -661,14 +798,32 @@ void main() {
       expect(find.byKey(const Key('open_lid_button')), findsOneWidget);
       expect(find.byKey(const Key('close_lid_button')), findsOneWidget);
       expect(find.byKey(const Key('measure_now_button')), findsOneWidget);
+
+      // Scroll down inside DeviceScreen ListView to verify INA219 Battery card
+      final listFinder = find.descendant(
+        of: find.byType(DeviceScreen),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.textContaining('INA219 Battery'),
+        200,
+        scrollable: listFinder.first,
+      );
       expect(find.textContaining('INA219 Battery'), findsOneWidget);
 
-      // Open CalibrationSheet from DeviceScreen
+      // Scroll back up to tap Calibrate -> launches full-screen DeviceConfigScreen
+      await tester.scrollUntilVisible(
+        find.text('Calibrate'),
+        -200,
+        scrollable: listFinder.first,
+      );
       await tester.tap(find.text('Calibrate'));
       await tester.pumpAndSettle();
-      expect(find.text('Sensor & Power Calibration'), findsOneWidget);
-      expect(find.text('HUD+Cat'), findsOneWidget);
-      expect(find.text('Apply Configuration to W.A.S.T.E. Node'), findsOneWidget);
+      expect(find.text('Device Configuration'), findsOneWidget);
+      expect(find.text('Lid & Servo'), findsOneWidget);
+      expect(find.text('Sensor & Alerts'), findsOneWidget);
+      expect(find.text('Display & LED'), findsOneWidget);
+      expect(find.text('All Changes Saved'), findsOneWidget);
 
       service.dispose();
     });

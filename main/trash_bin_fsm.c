@@ -27,12 +27,13 @@ typedef enum {
     FSM_EVT_PERIODIC_TIMER,
     FSM_EVT_REMOTE_MEASURE,
     FSM_EVT_REMOTE_OPEN,
-    FSM_EVT_REMOTE_CLOSE
+    FSM_EVT_REMOTE_CLOSE,
+    FSM_EVT_SERVO_TEST
 } fsm_evt_type_t;
 
 typedef struct {
     fsm_evt_type_t type;
-    uint8_t hold_s;
+    uint8_t param; /* hold_s for REMOTE_OPEN, angle for SERVO_TEST */
 } fsm_event_t;
 
 static QueueHandle_t s_fsm_queue = NULL;
@@ -83,7 +84,7 @@ static void IRAM_ATTR pir_gpio_isr_handler(void *arg)
     }
     fsm_event_t evt = {
         .type = FSM_EVT_PIR_MOTION,
-        .hold_s = 0,
+        .param = 0,
     };
     BaseType_t hp_woken = pdFALSE;
     xQueueSendFromISR(s_fsm_queue, &evt, &hp_woken);
@@ -100,7 +101,7 @@ static void periodic_timer_cb(void *arg)
     }
     fsm_event_t evt = {
         .type = FSM_EVT_PERIODIC_TIMER,
-        .hold_s = 0,
+        .param = 0,
     };
     xQueueSend(s_fsm_queue, &evt, 0);
 }
@@ -128,9 +129,9 @@ static void execute_measurement_and_publish(smartbin_trigger_t trigger, smartbin
     }
 
     uint8_t fill_pct = ultrasonic_calc_fill_percent(dist_cm, cfg_snap.full_dist_cm, cfg_snap.empty_dist_cm);
-    bool full_alert = (fill_pct >= 95);
+    bool full_alert = (fill_pct >= cfg_snap.full_alert_pct);
 
-    if (err == ESP_OK && fill_pct >= 85 && !full_alert) {
+    if (err == ESP_OK && fill_pct >= cfg_snap.near_full_pct && !full_alert) {
         char warn_l1[24];
         char warn_l2[24];
         snprintf(warn_l1, sizeof(warn_l1), "Bin fill: %u%%", (unsigned)fill_pct);
@@ -204,7 +205,9 @@ static void execute_lid_cycle(uint8_t requested_hold_s)
     app_config_get_snapshot(&cfg_snap);
     uint8_t hold_s = (requested_hold_s > 0) ? requested_hold_s : cfg_snap.hold_open_s;
     uint16_t hold_total_ds = (uint16_t)hold_s * 10U;
-    uint32_t max_stuck_s = CONFIG_SMARTBIN_MAX_STUCK_OPEN_SEC;
+    uint32_t max_stuck_s = (cfg_snap.max_stuck_open_s >= 5U)
+                               ? (uint32_t)cfg_snap.max_stuck_open_s
+                               : (uint32_t)CONFIG_SMARTBIN_MAX_STUCK_OPEN_SEC;
 
     taskENTER_CRITICAL(&s_fsm_mux);
     s_lid_cycle_active = true;
@@ -241,7 +244,7 @@ static void execute_lid_cycle(uint8_t requested_hold_s)
         }
 
         int64_t now_us = esp_timer_get_time();
-        bool pir_high = (gpio_get_level(PIR_GPIO_PIN) == 1);
+        bool pir_high = cfg_snap.pir_enabled && (gpio_get_level(PIR_GPIO_PIN) == 1);
 
         if (pir_high) {
             t_last_motion_us = now_us;
@@ -301,8 +304,11 @@ static void trash_bin_fsm_task(void *arg)
     ESP_LOGI(TAG, "Smart Trash Bin FSM task running on Core %d (wakeup_cause=%d)",
              xPortGetCoreID(), (int)wakeup_cause);
 
+    smartbin_config_t boot_cfg;
+    app_config_get_snapshot(&boot_cfg);
+
     /* Handle immediate action if waking from RTC Deep Sleep */
-    if (wakeup_cause == ESP_SLEEP_WAKEUP_EXT0 || gpio_get_level(PIR_GPIO_PIN) == 1) {
+    if (boot_cfg.pir_enabled && (wakeup_cause == ESP_SLEEP_WAKEUP_EXT0 || gpio_get_level(PIR_GPIO_PIN) == 1)) {
         execute_lid_cycle(0);
     } else if (wakeup_cause == ESP_SLEEP_WAKEUP_TIMER) {
         execute_measurement_and_publish(TRIGGER_PERIODIC, LID_STATE_CLOSED);
@@ -311,16 +317,23 @@ static void trash_bin_fsm_task(void *arg)
         execute_measurement_and_publish(TRIGGER_BOOT, LID_STATE_CLOSED);
     }
 
+    int64_t last_activity_us = esp_timer_get_time();
     fsm_event_t evt;
     while (1) {
-        /* If Deep Sleep Battery Mode is enabled and no motion is active, enter Deep Sleep */
+        /* If Deep Sleep Battery Mode is enabled and idle timer elapsed, enter Deep Sleep */
         smartbin_config_t cfg_snap;
         app_config_get_snapshot(&cfg_snap);
+        int64_t now_us = esp_timer_get_time();
+        int64_t idle_limit_us = (int64_t)((cfg_snap.deep_sleep_idle_s >= 15U) ? cfg_snap.deep_sleep_idle_s : 15U) * 1000000LL;
+        bool pir_active = cfg_snap.pir_enabled && (gpio_get_level(PIR_GPIO_PIN) == 1);
+
         if (cfg_snap.deep_sleep_enabled && uxQueueMessagesWaiting(s_fsm_queue) == 0 &&
-            gpio_get_level(PIR_GPIO_PIN) == 0) {
+            !pir_active && (now_us - last_activity_us) >= idle_limit_us) {
             /* Allow 2 seconds for MQTT telemetry transmission before sleeping */
             vTaskDelay(pdMS_TO_TICKS(2000));
-            if (uxQueueMessagesWaiting(s_fsm_queue) == 0 && gpio_get_level(PIR_GPIO_PIN) == 0) {
+            app_config_get_snapshot(&cfg_snap);
+            pir_active = cfg_snap.pir_enabled && (gpio_get_level(PIR_GPIO_PIN) == 1);
+            if (cfg_snap.deep_sleep_enabled && uxQueueMessagesWaiting(s_fsm_queue) == 0 && !pir_active) {
                 oled_dancing_cat_power_off();
                 rgb_status_off();
                 power_mgr_enter_deep_sleep(cfg_snap.periodic_interval_s);
@@ -330,28 +343,50 @@ static void trash_bin_fsm_task(void *arg)
         if (xQueueReceive(s_fsm_queue, &evt, pdMS_TO_TICKS(500)) == pdTRUE) {
             switch (evt.type) {
                 case FSM_EVT_PIR_MOTION:
+                    app_config_get_snapshot(&cfg_snap);
+                    if (cfg_snap.pir_enabled) {
+                        execute_lid_cycle(0);
+                        last_activity_us = esp_timer_get_time();
+                    }
+                    break;
+
                 case FSM_EVT_REMOTE_OPEN:
-                    execute_lid_cycle(evt.hold_s);
+                    execute_lid_cycle(evt.param);
+                    last_activity_us = esp_timer_get_time();
                     break;
 
                 case FSM_EVT_REMOTE_CLOSE:
                     ESP_LOGI(TAG, "Remote lid close requested while idle");
                     execute_remote_close();
+                    last_activity_us = esp_timer_get_time();
+                    break;
+
+                case FSM_EVT_SERVO_TEST:
+                    oled_dancing_cat_notify_activity();
+                    s_pir_blanked = true;
+                    servo_sg90_test_angle(evt.param);
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    drain_spurious_pir_events();
+                    s_pir_blanked = false;
+                    last_activity_us = esp_timer_get_time();
                     break;
 
                 case FSM_EVT_PERIODIC_TIMER:
                     ESP_LOGI(TAG, "Periodic ultrasonic timer fired while lid closed");
                     execute_measurement_and_publish(TRIGGER_PERIODIC, LID_STATE_CLOSED);
+                    last_activity_us = esp_timer_get_time();
                     break;
 
                 case FSM_EVT_REMOTE_MEASURE:
                     ESP_LOGI(TAG, "Remote ultrasonic measurement requested");
                     execute_measurement_and_publish(TRIGGER_REMOTE_CMD, LID_STATE_CLOSED);
+                    last_activity_us = esp_timer_get_time();
                     break;
             }
-        } else if (!s_pir_blanked && gpio_get_level(PIR_GPIO_PIN) == 1) {
+        } else if (!s_pir_blanked && cfg_snap.pir_enabled && gpio_get_level(PIR_GPIO_PIN) == 1) {
             /* Catch level-high PIR if rising edge occurred right as blanking ended */
             execute_lid_cycle(0);
+            last_activity_us = esp_timer_get_time();
         }
     }
 }
@@ -402,7 +437,7 @@ esp_err_t trash_bin_fsm_start(esp_sleep_wakeup_cause_t wakeup_cause)
 void trash_bin_fsm_trigger_measure_now(void)
 {
     if (s_fsm_queue != NULL) {
-        fsm_event_t evt = {.type = FSM_EVT_REMOTE_MEASURE, .hold_s = 0};
+        fsm_event_t evt = {.type = FSM_EVT_REMOTE_MEASURE, .param = 0};
         xQueueSend(s_fsm_queue, &evt, 0);
     }
 }
@@ -410,7 +445,7 @@ void trash_bin_fsm_trigger_measure_now(void)
 void trash_bin_fsm_trigger_remote_open(uint8_t hold_s)
 {
     if (s_fsm_queue != NULL) {
-        fsm_event_t evt = {.type = FSM_EVT_REMOTE_OPEN, .hold_s = hold_s};
+        fsm_event_t evt = {.type = FSM_EVT_REMOTE_OPEN, .param = hold_s};
         xQueueSend(s_fsm_queue, &evt, 0);
     }
 }
@@ -427,7 +462,18 @@ void trash_bin_fsm_trigger_remote_close(void)
     taskEXIT_CRITICAL(&s_fsm_mux);
 
     if (should_enqueue && s_fsm_queue != NULL) {
-        fsm_event_t evt = {.type = FSM_EVT_REMOTE_CLOSE, .hold_s = 0};
+        fsm_event_t evt = {.type = FSM_EVT_REMOTE_CLOSE, .param = 0};
+        xQueueSend(s_fsm_queue, &evt, 0);
+    }
+}
+
+void trash_bin_fsm_trigger_servo_test(uint8_t angle)
+{
+    if (angle > 180U) {
+        angle = 180U;
+    }
+    if (s_fsm_queue != NULL) {
+        fsm_event_t evt = {.type = FSM_EVT_SERVO_TEST, .param = angle};
         xQueueSend(s_fsm_queue, &evt, 0);
     }
 }

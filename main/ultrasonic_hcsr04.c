@@ -13,12 +13,22 @@ static const char *TAG = "ultrasonic";
 
 #define HCSR04_TRIG_PIN           ((gpio_num_t)CONFIG_SMARTBIN_ULTRA_TRIG_GPIO)
 #define HCSR04_ECHO_PIN           ((gpio_num_t)CONFIG_SMARTBIN_ULTRA_ECHO_GPIO)
-#define HCSR04_SAMPLE_COUNT       5
+#define HCSR04_MAX_SAMPLES        7
+#define HCSR04_DEFAULT_SAMPLES    5
 #define HCSR04_INTER_PING_MS      60
 #define HCSR04_WAIT_HIGH_US       6000
 #define HCSR04_ECHO_TIMEOUT_US    25000
 
 static portMUX_TYPE s_pulse_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint8_t s_sample_count = HCSR04_DEFAULT_SAMPLES;
+
+void ultrasonic_hcsr04_set_sample_count(uint8_t samples)
+{
+    if (samples != 3U && samples != 5U && samples != 7U) {
+        samples = HCSR04_DEFAULT_SAMPLES;
+    }
+    s_sample_count = samples;
+}
 
 esp_err_t ultrasonic_hcsr04_init(void)
 {
@@ -91,21 +101,26 @@ esp_err_t ultrasonic_measure_median_cm(float *out_distance_cm)
 
     power_mgr_set_5v_rail(true);
 
-    float samples[HCSR04_SAMPLE_COUNT];
+    int sample_count = (int)s_sample_count;
+    if (sample_count < 3 || sample_count > HCSR04_MAX_SAMPLES) {
+        sample_count = HCSR04_DEFAULT_SAMPLES;
+    }
+
+    float samples[HCSR04_MAX_SAMPLES];
     int valid_count = 0;
 
-    for (int i = 0; i < HCSR04_SAMPLE_COUNT; i++) {
+    for (int i = 0; i < sample_count; i++) {
         float cm = 0.0f;
         if (ultrasonic_ping_once_cm(&cm) == ESP_OK) {
             samples[valid_count++] = cm;
         }
-        if (i < (HCSR04_SAMPLE_COUNT - 1)) {
+        if (i < (sample_count - 1)) {
             vTaskDelay(pdMS_TO_TICKS(HCSR04_INTER_PING_MS));
         }
     }
 
     if (valid_count == 0) {
-        ESP_LOGW(TAG, "All %d ultrasonic pings timed out", HCSR04_SAMPLE_COUNT);
+        ESP_LOGW(TAG, "All %d ultrasonic pings timed out", sample_count);
         return ESP_ERR_TIMEOUT;
     }
 
@@ -122,7 +137,7 @@ esp_err_t ultrasonic_measure_median_cm(float *out_distance_cm)
 
     *out_distance_cm = samples[valid_count / 2];
     ESP_LOGI(TAG, "Median ultrasonic distance: %.2f cm (%d/%d valid pings)",
-             *out_distance_cm, valid_count, HCSR04_SAMPLE_COUNT);
+             *out_distance_cm, valid_count, sample_count);
     return ESP_OK;
 }
 

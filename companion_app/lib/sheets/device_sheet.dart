@@ -49,11 +49,10 @@ class _DeviceScreenState extends State<DeviceScreen> {
   }
 
   void _openCalibrationSheet() {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (_) => CalibrationSheet(service: widget.service),
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DeviceConfigScreen(service: widget.service),
+      ),
     );
   }
 

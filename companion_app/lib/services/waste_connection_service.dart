@@ -12,6 +12,19 @@ import '../models/telemetry.dart';
 
 export '../models/device_session.dart';
 
+/// Result of applying a partial or full [WasteBinConfig] update.
+class ConfigUpdateResult {
+  final bool ok;
+  final bool rebootRequired;
+  final String message;
+
+  const ConfigUpdateResult({
+    required this.ok,
+    this.rebootRequired = false,
+    this.message = '',
+  });
+}
+
 class WasteConnectionService extends ChangeNotifier {
   static const int maxHistoryEntries = WasteDeviceSession.maxHistoryEntries;
   static const String defaultPlaceholderDeviceId = 'smartbin_s3';
@@ -1027,6 +1040,16 @@ class WasteConnectionService extends ChangeNotifier {
         } else if (cmdName == 'reset_anim') {
           uri = Uri.parse('$base/api/oled/reset');
           body = jsonEncode({});
+        } else if (cmdName == 'reset_cycles' ||
+            cmdName == 'reset_battery_full' ||
+            cmdName == 'servo_test' ||
+            cmdName == 'reboot' ||
+            cmdName == 'factory_reset') {
+          uri = Uri.parse('$base/api/action');
+          body = jsonEncode({
+            'action': cmdName,
+            if (cmdPayload.containsKey('angle')) 'angle': cmdPayload['angle'],
+          });
         } else {
           uri = Uri.parse('$base/api/cmd');
           body = rawJson;
@@ -1108,13 +1131,176 @@ class WasteConnectionService extends ChangeNotifier {
         deviceId: deviceId,
       );
 
-  Future<bool> updateBinConfig(WasteBinConfig cfg, {String? deviceId}) async {
-    final ok = await sendCommandMap(cfg.toCommandJson(), deviceId: deviceId);
-    if (ok) {
-      _targetSession(deviceId).binConfig = cfg;
-      notifyListeners();
+  Future<bool> testServoAngle(int angle, {String? deviceId}) => sendCommandMap(
+        {'cmd': 'servo_test', 'angle': angle.clamp(0, 180)},
+        deviceId: deviceId,
+      );
+
+  Future<bool> resetOpenCycles({String? deviceId}) => sendCommandMap(
+        {'cmd': 'reset_cycles'},
+        deviceId: deviceId,
+      );
+
+  Future<bool> resetBatteryFull({String? deviceId}) => sendCommandMap(
+        {'cmd': 'reset_battery_full'},
+        deviceId: deviceId,
+      );
+
+  Future<bool> rebootDevice({String? deviceId}) => sendCommandMap(
+        {'cmd': 'reboot'},
+        deviceId: deviceId,
+      );
+
+  Future<bool> factoryResetDevice({String? deviceId}) => sendCommandMap(
+        {'cmd': 'factory_reset'},
+        deviceId: deviceId,
+      );
+
+  /// Sends only the fields that differ from [baseline] (defaults to the
+  /// session's current [WasteBinConfig]). Parses `reboot_required` from LAN
+  /// responses and falls back to client-side reboot detection on MQTT/BLE.
+  Future<ConfigUpdateResult> updateBinConfigDiff(
+    WasteBinConfig updated, {
+    WasteBinConfig? baseline,
+    String? deviceId,
+  }) async {
+    final session = _targetSession(deviceId);
+    final base = baseline ?? session.binConfig;
+    final diff = updated.diffFields(base);
+    if (diff.isEmpty) {
+      return const ConfigUpdateResult(
+        ok: true,
+        rebootRequired: false,
+        message: 'No changes to apply',
+      );
     }
-    return ok;
+
+    final payload = {'cmd': 'configure', ...diff};
+    final rawJson = jsonEncode(payload);
+    final inferredReboot = updated.requiresRebootComparedTo(base);
+
+    // 1. Priority 1: LAN HTTP REST (returns explicit reboot_required + error codes)
+    if (session.allowLan &&
+        session.lanConnected &&
+        session.lanHost.isNotEmpty) {
+      try {
+        final uri =
+            Uri.parse('http://${session.lanHost}:${session.lanPort}/api/config');
+        final resp = await _httpClient
+            .post(
+              uri,
+              headers: {'Content-Type': 'application/json'},
+              body: rawJson,
+            )
+            .timeout(const Duration(seconds: 5));
+
+        if (resp.statusCode == 200) {
+          bool rebootReq = inferredReboot;
+          try {
+            final decoded = jsonDecode(resp.body);
+            if (decoded is Map<String, dynamic> &&
+                decoded['reboot_required'] is bool) {
+              rebootReq = decoded['reboot_required'] as bool;
+            }
+          } catch (_) {}
+          session.binConfig = updated;
+          _statusMessage =
+              'Updated ${diff.length} setting(s) on ${session.displayName} via LAN';
+          notifyListeners();
+          return ConfigUpdateResult(
+            ok: true,
+            rebootRequired: rebootReq,
+            message: _statusMessage,
+          );
+        } else if (resp.statusCode == 400) {
+          String errCode = 'HTTP 400';
+          try {
+            final decoded = jsonDecode(resp.body);
+            if (decoded is Map<String, dynamic> && decoded['error'] is String) {
+              errCode = decoded['error'] as String;
+            }
+          } catch (_) {}
+          _statusMessage = 'Config rejected: $errCode';
+          notifyListeners();
+          return ConfigUpdateResult(ok: false, message: _statusMessage);
+        }
+      } catch (_) {
+        session.lanConnected = false;
+      }
+    }
+
+    // 2. Priority 2: Cloud MQTT
+    if (session.allowMqtt && _mqttConnected && _mqttClient != null) {
+      try {
+        final builder = MqttClientPayloadBuilder();
+        builder.addUTF8String(rawJson);
+        final topic = 'smartbin/${session.deviceId}/cmd';
+        _mqttClient!
+            .publishMessage(topic, MqttQos.atLeastOnce, builder.payload!);
+        session.binConfig = updated;
+        _statusMessage =
+            'Updated ${diff.length} setting(s) via MQTT ($topic)';
+        notifyListeners();
+        return ConfigUpdateResult(
+          ok: true,
+          rebootRequired: inferredReboot,
+          message: _statusMessage,
+        );
+      } catch (_) {}
+    }
+
+    // 3. Priority 3: BLE GATT 0xFF06 (split into MTU-safe batches if needed)
+    if (session.allowBle && session.bleConnected && session.chrCmd != null) {
+      try {
+        const maxBleJsonBytes = 200;
+        final batches = <Map<String, dynamic>>[];
+        var current = <String, dynamic>{'cmd': 'configure'};
+
+        for (final entry in diff.entries) {
+          final candidate = {...current, entry.key: entry.value};
+          if (utf8.encode(jsonEncode(candidate)).length > maxBleJsonBytes &&
+              current.length > 1) {
+            batches.add(current);
+            current = {'cmd': 'configure', entry.key: entry.value};
+          } else {
+            current = candidate;
+          }
+        }
+        if (current.length > 1) {
+          batches.add(current);
+        }
+
+        for (final batch in batches) {
+          await session.chrCmd!.write(
+            utf8.encode(jsonEncode(batch)),
+            withoutResponse: false,
+          );
+        }
+
+        session.binConfig = updated;
+        _statusMessage =
+            'Updated ${diff.length} setting(s) via BLE (${batches.length} write${batches.length == 1 ? '' : 's'})';
+        notifyListeners();
+        return ConfigUpdateResult(
+          ok: true,
+          rebootRequired: inferredReboot,
+          message: _statusMessage,
+        );
+      } catch (e) {
+        _statusMessage = 'BLE Config Error: $e';
+        notifyListeners();
+        return ConfigUpdateResult(ok: false, message: _statusMessage);
+      }
+    }
+
+    _statusMessage = 'Cannot apply configuration: Disconnected';
+    notifyListeners();
+    return ConfigUpdateResult(ok: false, message: _statusMessage);
+  }
+
+  Future<bool> updateBinConfig(WasteBinConfig cfg, {String? deviceId}) async {
+    final res = await updateBinConfigDiff(cfg, deviceId: deviceId);
+    return res.ok;
   }
 
   // -------------------- Custom OLED Animation Upload & Reset --------------------

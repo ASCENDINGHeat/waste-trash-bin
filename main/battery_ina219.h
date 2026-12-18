@@ -45,6 +45,16 @@ void battery_ina219_get_status(battery_status_t *out);
 void battery_ina219_update_config(uint16_t capacity_mah, uint8_t low_pct);
 
 /**
+ * @brief Set INA219 shunt resistor value in mOhm (10..1000) prior to start.
+ */
+void battery_ina219_set_shunt_mohm(uint16_t shunt_mohm);
+
+/**
+ * @brief Reset coulomb counter SoC to 100% (call after charging cell to full).
+ */
+void battery_ina219_reset_full(void);
+
+/**
  * @brief Put the INA219 into power-down mode (<15 uA) before ESP32-S3 Deep Sleep.
  */
 void battery_ina219_power_down(void);

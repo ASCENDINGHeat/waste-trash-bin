@@ -9,17 +9,45 @@ static const char *TAG = "rgb_status";
 static led_strip_handle_t s_led_strip = NULL;
 static esp_timer_handle_t s_off_timer = NULL;
 static bool s_ble_active = false;
+static bool s_rgb_enabled = true;
+static uint8_t s_rgb_brightness_pct = 100;
+static uint8_t s_rgb_hold_s = 5;
+static uint8_t s_near_full_pct = 85;
+static uint8_t s_full_alert_pct = 95;
 
 static void rgb_set_rgb(uint8_t r, uint8_t g, uint8_t b)
 {
     if (s_led_strip == NULL) {
         return;
     }
-    if (r == 0 && g == 0 && b == 0) {
+    if (!s_rgb_enabled || s_rgb_brightness_pct == 0 || (r == 0 && g == 0 && b == 0)) {
         led_strip_clear(s_led_strip);
     } else {
-        led_strip_set_pixel(s_led_strip, 0, r, g, b);
-        led_strip_refresh(s_led_strip);
+        uint8_t sr = (uint8_t)(((uint16_t)r * s_rgb_brightness_pct) / 100U);
+        uint8_t sg = (uint8_t)(((uint16_t)g * s_rgb_brightness_pct) / 100U);
+        uint8_t sb = (uint8_t)(((uint16_t)b * s_rgb_brightness_pct) / 100U);
+        if (sr == 0 && sg == 0 && sb == 0) {
+            led_strip_clear(s_led_strip);
+        } else {
+            led_strip_set_pixel(s_led_strip, 0, sr, sg, sb);
+            led_strip_refresh(s_led_strip);
+        }
+    }
+}
+
+void rgb_status_update_config(bool enabled, uint8_t brightness_pct, uint8_t hold_s,
+                              uint8_t near_full_pct, uint8_t full_alert_pct)
+{
+    s_rgb_enabled = enabled;
+    s_rgb_brightness_pct = (brightness_pct > 100U) ? 100U : brightness_pct;
+    s_rgb_hold_s = (hold_s < 1U) ? 1U : ((hold_s > 30U) ? 30U : hold_s);
+    s_near_full_pct = near_full_pct;
+    s_full_alert_pct = full_alert_pct;
+
+    if (!s_rgb_enabled || s_rgb_brightness_pct == 0) {
+        rgb_status_off();
+    } else if (s_ble_active) {
+        rgb_set_rgb(0, 8, 32);
     }
 }
 
@@ -76,21 +104,27 @@ esp_err_t rgb_status_init(void)
 
 void rgb_status_show_fill_level(uint8_t fill_percent)
 {
-    if (s_led_strip == NULL) {
+    if (s_led_strip == NULL || !s_rgb_enabled || s_rgb_brightness_pct == 0) {
         return;
     }
 
-    if (fill_percent < 50) {
+    uint8_t warn_pct = (s_near_full_pct >= 50U) ? s_near_full_pct : 50U;
+    uint8_t amber_pct = (warn_pct > 25U) ? (uint8_t)(warn_pct - 25U) : 50U;
+    if (amber_pct > 50U) {
+        amber_pct = 50U;
+    }
+
+    if (fill_percent < amber_pct) {
         rgb_set_rgb(0, 32, 0);    /* Green */
-    } else if (fill_percent < 85) {
+    } else if (fill_percent < warn_pct) {
         rgb_set_rgb(36, 20, 0);   /* Yellow / Amber */
     } else {
-        rgb_set_rgb(48, 0, 0);    /* Red (Full alert) */
+        rgb_set_rgb(48, 0, 0);    /* Red (Near-full / Full alert) */
     }
 
     if (s_off_timer != NULL) {
         esp_timer_stop(s_off_timer);
-        esp_timer_start_once(s_off_timer, 5ULL * 1000000ULL); /* Auto-off after 5s */
+        esp_timer_start_once(s_off_timer, (uint64_t)s_rgb_hold_s * 1000000ULL);
     }
 }
 

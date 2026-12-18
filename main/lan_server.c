@@ -2,6 +2,9 @@
 #include "anim_storage.h"
 #include "oled_dancing_cat.h"
 #include "battery_ina219.h"
+#include "rgb_status.h"
+#include "servo_sg90.h"
+#include "ultrasonic_hcsr04.h"
 #include "trash_bin_fsm.h"
 #include "app_config.h"
 #include "net_ble_mqtt.h"
@@ -74,16 +77,6 @@ static const char *lid_state_to_str(smartbin_lid_state_t st)
         case LID_STATE_MEASURING: return "measuring";
         case LID_STATE_COOLDOWN:  return "cooldown";
         default:                  return "unknown";
-    }
-}
-
-static const char *oled_ui_mode_to_str(uint8_t mode)
-{
-    switch ((oled_ui_mode_t)mode) {
-        case OLED_UI_MODE_SPLIT_DASHBOARD: return "split_dashboard";
-        case OLED_UI_MODE_MASCOT_ONLY:     return "mascot_only";
-        case OLED_UI_MODE_HUD_MASCOT:
-        default:                           return "hud_mascot";
     }
 }
 
@@ -213,17 +206,13 @@ static esp_err_t api_status_get_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "anim_custom", is_custom);
     cJSON_AddStringToObject(root, "anim_source", is_custom ? "custom" : "default");
     cJSON_AddNumberToObject(root, "anim_frames", num_frames);
-    cJSON_AddNumberToObject(root, "periodic_interval_s", cfg.periodic_interval_s);
-    cJSON_AddNumberToObject(root, "oled_sleep_timeout_s", cfg.oled_sleep_timeout_s);
-    cJSON_AddStringToObject(root, "oled_ui_mode", oled_ui_mode_to_str(cfg.oled_ui_mode));
     cJSON_AddBoolToObject(root, "battery_present", batt.present);
     cJSON_AddNumberToObject(root, "battery_pct", batt.soc_pct);
     cJSON_AddNumberToObject(root, "battery_v", (double)lroundf(batt.voltage_v * 100.0f) / 100.0);
     cJSON_AddNumberToObject(root, "battery_ma", (double)lroundf(batt.current_ma * 10.0f) / 10.0);
     cJSON_AddBoolToObject(root, "battery_charging", batt.charging);
     cJSON_AddBoolToObject(root, "battery_low", batt.low_battery);
-    cJSON_AddNumberToObject(root, "batt_capacity_mah", cfg.batt_capacity_mah);
-    cJSON_AddNumberToObject(root, "batt_low_pct", cfg.batt_low_pct);
+    app_config_append_to_json(root, &cfg);
 
     char *json_out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -465,11 +454,11 @@ static esp_err_t api_measure_post_handler(httpd_req_t *req)
 
 /**
  * @brief POST /api/config
- * Updates configuration parameters.
+ * Updates partial or full configuration parameters and persists to NVS.
  */
 static esp_err_t api_config_post_handler(httpd_req_t *req)
 {
-    char body[512];
+    char body[1024];
     int err_status = 400;
     const char *err_json = "{\"error\":\"empty_body\"}";
     if (!recv_json_body(req, body, sizeof(body), &err_status, &err_json)) {
@@ -481,139 +470,129 @@ static esp_err_t api_config_post_handler(httpd_req_t *req)
         return send_json_response(req, "{\"error\":\"invalid_json\"}", 400);
     }
 
-    const cJSON *full_cm = cJSON_GetObjectItemCaseSensitive(root, "full_cm");
-    const cJSON *empty_cm = cJSON_GetObjectItemCaseSensitive(root, "empty_cm");
-    const cJSON *per_s = cJSON_GetObjectItemCaseSensitive(root, "periodic_interval_s");
-    const cJSON *oled_s = cJSON_GetObjectItemCaseSensitive(root, "oled_sleep_timeout_s");
-    const cJSON *ui_mode = cJSON_GetObjectItemCaseSensitive(root, "oled_ui_mode");
-    const cJSON *hold_s = cJSON_GetObjectItemCaseSensitive(root, "hold_open_s");
-    const cJSON *batt_cap = cJSON_GetObjectItemCaseSensitive(root, "batt_capacity_mah");
-    const cJSON *batt_low = cJSON_GetObjectItemCaseSensitive(root, "batt_low_pct");
-
-    bool reload_timer = false;
-    uint32_t new_periodic_s = 0;
-    bool update_oled_sleep = false;
-    uint32_t new_oled_sleep_s = 0;
-    bool update_batt = false;
-    uint16_t new_batt_cap = 0;
-    uint8_t new_batt_low = 0;
-    bool update_ui_mode = false;
-    uint8_t new_ui_mode = 0;
-
-    app_config_lock();
-    smartbin_config_t *cfg = app_config_get();
-
-    /* Cross-check full_dist_cm < empty_dist_cm on both partial and full updates */
-    float new_full = cfg->full_dist_cm;
-    float new_empty = cfg->empty_dist_cm;
-    bool has_full = cJSON_IsNumber(full_cm);
-    bool has_empty = cJSON_IsNumber(empty_cm);
-
-    if (has_full) {
-        if (full_cm->valuedouble <= 1.0 || full_cm->valuedouble > 400.0) {
-            app_config_unlock();
-            cJSON_Delete(root);
-            return send_json_response(req, "{\"error\":\"invalid_full_cm\"}", 400);
-        }
-        new_full = (float)full_cm->valuedouble;
-    }
-    if (has_empty) {
-        if (empty_cm->valuedouble <= 1.0 || empty_cm->valuedouble > 400.0) {
-            app_config_unlock();
-            cJSON_Delete(root);
-            return send_json_response(req, "{\"error\":\"invalid_empty_cm\"}", 400);
-        }
-        new_empty = (float)empty_cm->valuedouble;
-    }
-    if ((has_full || has_empty) && !(new_full < new_empty)) {
-        app_config_unlock();
-        cJSON_Delete(root);
-        return send_json_response(req, "{\"error\":\"full_must_be_less_than_empty\"}", 400);
-    }
-
-    if (ui_mode != NULL) {
-        if (cJSON_IsString(ui_mode) && ui_mode->valuestring != NULL) {
-            if (strcmp(ui_mode->valuestring, "hud_mascot") == 0) {
-                new_ui_mode = (uint8_t)OLED_UI_MODE_HUD_MASCOT;
-                update_ui_mode = true;
-            } else if (strcmp(ui_mode->valuestring, "split_dashboard") == 0) {
-                new_ui_mode = (uint8_t)OLED_UI_MODE_SPLIT_DASHBOARD;
-                update_ui_mode = true;
-            } else if (strcmp(ui_mode->valuestring, "mascot_only") == 0) {
-                new_ui_mode = (uint8_t)OLED_UI_MODE_MASCOT_ONLY;
-                update_ui_mode = true;
-            } else {
-                app_config_unlock();
-                cJSON_Delete(root);
-                return send_json_response(req, "{\"error\":\"invalid_oled_ui_mode\"}", 400);
-            }
-        } else if (cJSON_IsNumber(ui_mode) && ui_mode->valueint >= 0 && ui_mode->valueint <= 2) {
-            new_ui_mode = (uint8_t)ui_mode->valueint;
-            update_ui_mode = true;
-        } else {
-            app_config_unlock();
-            cJSON_Delete(root);
-            return send_json_response(req, "{\"error\":\"invalid_oled_ui_mode\"}", 400);
-        }
-    }
-
-    if (has_full || has_empty) {
-        cfg->full_dist_cm = new_full;
-        cfg->empty_dist_cm = new_empty;
-    }
-    if (cJSON_IsNumber(per_s) && per_s->valueint >= 30) {
-        cfg->periodic_interval_s = (uint32_t)per_s->valueint;
-        new_periodic_s = cfg->periodic_interval_s;
-        reload_timer = true;
-    }
-    if (cJSON_IsNumber(oled_s) && oled_s->valueint >= 0) {
-        cfg->oled_sleep_timeout_s = (uint32_t)oled_s->valueint;
-        new_oled_sleep_s = cfg->oled_sleep_timeout_s;
-        update_oled_sleep = true;
-    }
-    if (cJSON_IsNumber(hold_s) && hold_s->valueint >= 1 && hold_s->valueint <= 60) {
-        cfg->hold_open_s = (uint8_t)hold_s->valueint;
-    }
-    if (cJSON_IsNumber(batt_cap) && batt_cap->valueint >= 100 && batt_cap->valueint <= 20000) {
-        cfg->batt_capacity_mah = (uint16_t)batt_cap->valueint;
-        update_batt = true;
-    }
-    if (cJSON_IsNumber(batt_low) && batt_low->valueint >= 5 && batt_low->valueint <= 50) {
-        cfg->batt_low_pct = (uint8_t)batt_low->valueint;
-        update_batt = true;
-    }
-    if (update_batt) {
-        new_batt_cap = cfg->batt_capacity_mah;
-        new_batt_low = cfg->batt_low_pct;
-    }
-    if (update_ui_mode) {
-        cfg->oled_ui_mode = new_ui_mode;
-    }
-
-    esp_err_t save_err = app_config_save(cfg);
-    app_config_unlock();
+    smartbin_config_apply_result_t res;
+    esp_err_t apply_err = app_config_apply_json(root, &res);
     cJSON_Delete(root);
 
-    if (reload_timer) {
-        trash_bin_fsm_reload_timer(new_periodic_s);
-    }
-    if (update_oled_sleep) {
-        oled_dancing_cat_set_sleep_timeout(new_oled_sleep_s);
-    }
-    if (update_batt) {
-        battery_ina219_update_config(new_batt_cap, new_batt_low);
-    }
-    if (update_ui_mode) {
-        oled_hud_set_ui_mode((oled_ui_mode_t)new_ui_mode);
+    if (apply_err != ESP_OK) {
+        char err_buf[96];
+        const char *code = (res.error_code != NULL) ? res.error_code : "config_apply_failed";
+        snprintf(err_buf, sizeof(err_buf), "{\"error\":\"%s\"}", code);
+        int status = (apply_err == ESP_ERR_INVALID_ARG) ? 400 : 500;
+        return send_json_response(req, err_buf, status);
     }
 
-    if (save_err != ESP_OK) {
-        ESP_LOGE(TAG, "LAN HTTP failed to persist configuration in NVS: %s", esp_err_to_name(save_err));
-        return send_json_response(req, "{\"error\":\"config_save_failed\"}", 500);
+    smartbin_config_t cfg_snap;
+    app_config_get_snapshot(&cfg_snap);
+
+    if (res.reload_timer) {
+        trash_bin_fsm_reload_timer(cfg_snap.periodic_interval_s);
+    }
+    if (res.update_oled_sleep) {
+        oled_dancing_cat_set_sleep_timeout(cfg_snap.oled_sleep_timeout_s);
+    }
+    if (res.update_oled_ui) {
+        oled_hud_set_ui_mode((oled_ui_mode_t)cfg_snap.oled_ui_mode);
+    }
+    if (res.update_oled_display) {
+        oled_dancing_cat_set_display_config(cfg_snap.oled_contrast,
+                                            cfg_snap.oled_flip_180,
+                                            cfg_snap.oled_invert);
+    }
+    if (res.update_rgb) {
+        rgb_status_update_config(cfg_snap.rgb_enabled, cfg_snap.rgb_brightness_pct,
+                                 cfg_snap.rgb_hold_s, cfg_snap.near_full_pct,
+                                 cfg_snap.full_alert_pct);
+    }
+    if (res.update_batt) {
+        battery_ina219_update_config(cfg_snap.batt_capacity_mah, cfg_snap.batt_low_pct);
+    }
+    if (res.update_ultra) {
+        ultrasonic_hcsr04_set_sample_count(cfg_snap.ultra_samples);
+    }
+    if (res.update_servo) {
+        servo_sg90_set_close_params(cfg_snap.servo_close_speed, cfg_snap.settle_delay_ms);
+    }
+    if (res.update_mqtt) {
+        net_ble_mqtt_reconfigure_mqtt();
     }
 
-    ESP_LOGI(TAG, "LAN HTTP updated configuration in NVS");
-    return send_json_response(req, "{\"status\":\"ok\"}", 200);
+    char resp_buf[96];
+    snprintf(resp_buf, sizeof(resp_buf),
+             "{\"status\":\"ok\",\"reboot_required\":%s}",
+             res.reboot_required ? "true" : "false");
+    ESP_LOGI(TAG, "LAN HTTP updated configuration in NVS (reboot_required=%d)", (int)res.reboot_required);
+    return send_json_response(req, resp_buf, 200);
+}
+
+/**
+ * @brief POST /api/action
+ * Executes device maintenance/test actions:
+ *   reset_cycles, reset_battery_full, servo_test, reboot, factory_reset
+ */
+static esp_err_t api_action_post_handler(httpd_req_t *req)
+{
+    char body[256];
+    int err_status = 400;
+    const char *err_json = "{\"error\":\"empty_body\"}";
+    if (!recv_json_body(req, body, sizeof(body), &err_status, &err_json)) {
+        return send_json_response(req, err_json, err_status);
+    }
+
+    cJSON *root = cJSON_Parse(body);
+    if (root == NULL) {
+        return send_json_response(req, "{\"error\":\"invalid_json\"}", 400);
+    }
+
+    const cJSON *action_item = cJSON_GetObjectItemCaseSensitive(root, "action");
+    if (!cJSON_IsString(action_item) || action_item->valuestring == NULL) {
+        action_item = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+    }
+    if (!cJSON_IsString(action_item) || action_item->valuestring == NULL) {
+        cJSON_Delete(root);
+        return send_json_response(req, "{\"error\":\"missing_action\"}", 400);
+    }
+
+    const char *action = action_item->valuestring;
+    if (strcmp(action, "reset_cycles") == 0) {
+        cJSON_Delete(root);
+        esp_err_t err = app_config_reset_cycles(app_config_get());
+        if (err != ESP_OK) {
+            return send_json_response(req, "{\"error\":\"reset_cycles_failed\"}", 500);
+        }
+        return send_json_response(req, "{\"status\":\"ok\",\"open_cycles\":0}", 200);
+    } else if (strcmp(action, "reset_battery_full") == 0) {
+        cJSON_Delete(root);
+        battery_ina219_reset_full();
+        return send_json_response(req, "{\"status\":\"ok\",\"battery_pct\":100}", 200);
+    } else if (strcmp(action, "servo_test") == 0) {
+        const cJSON *angle_item = cJSON_GetObjectItemCaseSensitive(root, "angle");
+        if (!cJSON_IsNumber(angle_item) || angle_item->valueint < 0 || angle_item->valueint > 180) {
+            cJSON_Delete(root);
+            return send_json_response(req, "{\"error\":\"invalid_angle\"}", 400);
+        }
+        uint8_t angle = (uint8_t)angle_item->valueint;
+        cJSON_Delete(root);
+        trash_bin_fsm_trigger_servo_test(angle);
+        char resp[64];
+        snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"angle\":%u}", (unsigned)angle);
+        return send_json_response(req, resp, 200);
+    } else if (strcmp(action, "reboot") == 0) {
+        cJSON_Delete(root);
+        net_ble_mqtt_schedule_reboot(800);
+        return send_json_response(req, "{\"status\":\"ok\",\"rebooting\":true}", 200);
+    } else if (strcmp(action, "factory_reset") == 0) {
+        cJSON_Delete(root);
+        esp_err_t err = app_config_factory_reset();
+        if (err != ESP_OK) {
+            return send_json_response(req, "{\"error\":\"factory_reset_failed\"}", 500);
+        }
+        net_ble_mqtt_schedule_reboot(800);
+        return send_json_response(req, "{\"status\":\"ok\",\"factory_reset\":true,\"rebooting\":true}", 200);
+    }
+
+    cJSON_Delete(root);
+    return send_json_response(req, "{\"error\":\"unknown_action\"}", 400);
 }
 
 /**
@@ -673,6 +652,13 @@ static const httpd_uri_t uri_api_config = {
     .user_ctx  = NULL,
 };
 
+static const httpd_uri_t uri_api_action = {
+    .uri       = "/api/action",
+    .method    = HTTP_POST,
+    .handler   = api_action_post_handler,
+    .user_ctx  = NULL,
+};
+
 static const httpd_uri_t uri_options_all = {
     .uri       = "/*",
     .method    = HTTP_OPTIONS,
@@ -682,7 +668,7 @@ static const httpd_uri_t uri_options_all = {
 
 /* ---------------- mDNS Lifecycle ---------------- */
 
-static esp_err_t start_mdns_service(void)
+static esp_err_t start_mdns_service(uint16_t port)
 {
     if (s_mdns_initialized) {
         return ESP_OK;
@@ -692,14 +678,18 @@ static esp_err_t start_mdns_service(void)
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_device_id, sizeof(s_device_id), "smartbin_s3_%02x%02x%02x", mac[3], mac[4], mac[5]);
 
+    smartbin_config_t cfg_snap;
+    app_config_get_snapshot(&cfg_snap);
+    const char *mdns_host = (cfg_snap.device_name[0] != '\0') ? cfg_snap.device_name : s_device_id;
+
     esp_err_t err = mdns_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mdns_init failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    mdns_hostname_set(s_device_id);
-    mdns_instance_name_set(s_device_id);
+    mdns_hostname_set(mdns_host);
+    mdns_instance_name_set(mdns_host);
 
     mdns_txt_item_t service_txt_data[] = {
         {"version", "2.0.0"},
@@ -708,7 +698,7 @@ static esp_err_t start_mdns_service(void)
         {"type", "receptacle"},
     };
 
-    err = mdns_service_add(s_device_id, "_waste", "_tcp", 80,
+    err = mdns_service_add(mdns_host, "_waste", "_tcp", port,
                            service_txt_data, sizeof(service_txt_data) / sizeof(service_txt_data[0]));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mdns_service_add failed: %s", esp_err_to_name(err));
@@ -717,7 +707,7 @@ static esp_err_t start_mdns_service(void)
     }
 
     s_mdns_initialized = true;
-    ESP_LOGI(TAG, "mDNS announced: hostname='%s.local', service='_waste._tcp':80", s_device_id);
+    ESP_LOGI(TAG, "mDNS announced: hostname='%s.local', service='_waste._tcp':%u", mdns_host, (unsigned)port);
     return ESP_OK;
 }
 
@@ -741,6 +731,17 @@ esp_err_t lan_server_start(void)
         xSemaphoreTake(mux, portMAX_DELAY);
     }
 
+    smartbin_config_t cfg_snap;
+    app_config_get_snapshot(&cfg_snap);
+    if (!cfg_snap.lan_enabled) {
+        ESP_LOGI(TAG, "LAN HTTP server is disabled in NVS configuration");
+        if (mux != NULL) {
+            xSemaphoreGive(mux);
+        }
+        return ESP_OK;
+    }
+    uint16_t port = (cfg_snap.lan_port == 80 || cfg_snap.lan_port >= 1024) ? cfg_snap.lan_port : 80;
+
     if (s_server != NULL) {
         ESP_LOGI(TAG, "LAN HTTP server is already running");
         if (mux != NULL) {
@@ -749,13 +750,13 @@ esp_err_t lan_server_start(void)
         return ESP_OK;
     }
 
-    esp_err_t err = start_mdns_service();
+    esp_err_t err = start_mdns_service(port);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Proceeding with HTTP server despite mDNS warning (%s)", esp_err_to_name(err));
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = 80;
+    config.server_port = port;
     config.ctrl_port = 32768;
     config.stack_size = 10240;
     config.max_uri_handlers = 12;
@@ -777,6 +778,7 @@ esp_err_t lan_server_start(void)
     httpd_register_uri_handler(s_server, &uri_api_lid);
     httpd_register_uri_handler(s_server, &uri_api_measure);
     httpd_register_uri_handler(s_server, &uri_api_config);
+    httpd_register_uri_handler(s_server, &uri_api_action);
     httpd_register_uri_handler(s_server, &uri_options_all);
 
     ESP_LOGI(TAG, "LAN HTTP server started successfully on port %d", config.server_port);

@@ -23,6 +23,16 @@ static void on_remote_config_updated(const smartbin_config_t *new_cfg)
     if (new_cfg != NULL) {
         trash_bin_fsm_reload_timer(new_cfg->periodic_interval_s);
         battery_ina219_update_config(new_cfg->batt_capacity_mah, new_cfg->batt_low_pct);
+        oled_dancing_cat_set_sleep_timeout(new_cfg->oled_sleep_timeout_s);
+        oled_hud_set_ui_mode((oled_ui_mode_t)new_cfg->oled_ui_mode);
+        oled_dancing_cat_set_display_config(new_cfg->oled_contrast,
+                                            new_cfg->oled_flip_180,
+                                            new_cfg->oled_invert);
+        rgb_status_update_config(new_cfg->rgb_enabled, new_cfg->rgb_brightness_pct,
+                                 new_cfg->rgb_hold_s, new_cfg->near_full_pct,
+                                 new_cfg->full_alert_pct);
+        servo_sg90_set_close_params(new_cfg->servo_close_speed, new_cfg->settle_delay_ms);
+        ultrasonic_hcsr04_set_sample_count(new_cfg->ultra_samples);
     }
 }
 
@@ -49,12 +59,18 @@ void app_main(void)
     ESP_ERROR_CHECK(smartbin_i2c_bus_init());
 
     /* 4. Probe/init INA219 while I2C bus is idle, then start Core 1 OLED HUD engine */
+    battery_ina219_set_shunt_mohm(cfg->ina219_shunt_mohm);
     ESP_ERROR_CHECK(battery_ina219_start(cfg->batt_capacity_mah, cfg->batt_low_pct));
     ESP_ERROR_CHECK(oled_dancing_cat_start(cfg->oled_sleep_timeout_s));
 
     /* 5. Initialize Onboard WS2812B Status RGB LED (GPIO 48), SG90 Servo (GPIO 21), and HC-SR04 (GPIO 5, 18) */
     rgb_status_init();
+    rgb_status_update_config(cfg->rgb_enabled, cfg->rgb_brightness_pct,
+                             cfg->rgb_hold_s, cfg->near_full_pct,
+                             cfg->full_alert_pct);
+    servo_sg90_set_close_params(cfg->servo_close_speed, cfg->settle_delay_ms);
     ESP_ERROR_CHECK(servo_sg90_init(cfg->servo_closed_angle));
+    ultrasonic_hcsr04_set_sample_count(cfg->ultra_samples);
     ESP_ERROR_CHECK(ultrasonic_hcsr04_init());
 
     /* 6. Initialize Wi-Fi STA, NimBLE Provisioning/Failover, MQTT Client & PSRAM Ring Buffer */

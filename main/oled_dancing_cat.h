@@ -87,6 +87,11 @@ void oled_dancing_cat_power_off(void);
 void oled_hud_set_ui_mode(oled_ui_mode_t mode);
 
 /**
+ * @brief Update OLED contrast (0..255), 180-degree flip, and global display invert.
+ */
+void oled_dancing_cat_set_display_config(uint8_t contrast, bool flip_180, bool global_invert);
+
+/**
  * @brief Replace the full shared Core 1 HUD state snapshot.
  */
 void oled_hud_update(const oled_hud_state_t *state);

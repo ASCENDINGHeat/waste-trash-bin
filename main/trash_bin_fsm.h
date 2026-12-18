@@ -35,6 +35,11 @@ void trash_bin_fsm_trigger_remote_open(uint8_t hold_s);
 void trash_bin_fsm_trigger_remote_close(void);
 
 /**
+ * @brief Trigger a live servo angle test (0..180 deg) serialized on the FSM task
+ */
+void trash_bin_fsm_trigger_servo_test(uint8_t angle);
+
+/**
  * @brief Copy the latest telemetry snapshot produced by the FSM (thread-safe)
  *
  * @param[out] out_telem Destination telemetry struct

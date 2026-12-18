@@ -25,6 +25,8 @@ static const char *TAG = "servo_sg90";
 #define SERVO_CLOSE_MIN_STEPS        10
 
 static uint8_t s_last_angle = 0;
+static volatile uint8_t s_close_speed = 1; /* 0=fast, 1=normal, 2=slow */
+static volatile uint16_t s_settle_delay_ms = 400;
 
 static uint8_t clamp_angle(uint8_t angle)
 {
@@ -108,22 +110,63 @@ esp_err_t servo_sg90_open_fast(uint8_t open_angle)
     return err;
 }
 
+void servo_sg90_set_close_params(uint8_t speed_mode, uint16_t settle_delay_ms)
+{
+    if (speed_mode > 2U) {
+        speed_mode = 1U;
+    }
+    if (settle_delay_ms < 200U) {
+        settle_delay_ms = 200U;
+    } else if (settle_delay_ms > 2000U) {
+        settle_delay_ms = 2000U;
+    }
+    s_close_speed = speed_mode;
+    s_settle_delay_ms = settle_delay_ms;
+}
+
+esp_err_t servo_sg90_test_angle(uint8_t angle)
+{
+    angle = clamp_angle(angle);
+    uint32_t delay_ms = compute_open_delay_ms(s_last_angle, angle);
+    if (delay_ms < 450U) {
+        delay_ms = 450U;
+    }
+
+    power_mgr_set_5v_rail(true);
+    ESP_LOGI(TAG, "Testing servo angle %u deg (%lu ms)", angle, (unsigned long)delay_ms);
+    esp_err_t err = servo_set_angle_raw(angle);
+    vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    ledc_stop(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL, 0);
+    s_last_angle = angle;
+    return err;
+}
+
 esp_err_t servo_sg90_close_soft_and_detach(uint8_t from_angle, uint8_t closed_angle)
 {
     from_angle = clamp_angle(from_angle);
     closed_angle = clamp_angle(closed_angle);
 
+    uint8_t speed = s_close_speed;
+    uint16_t settle_ms = s_settle_delay_ms;
+    int full_sweep_steps = SERVO_CLOSE_FULL_SWEEP_STEPS; /* normal: 50 steps * 20ms = 1000ms */
+    if (speed == 0U) {
+        full_sweep_steps = 25; /* fast: ~500ms */
+    } else if (speed == 2U) {
+        full_sweep_steps = 90; /* slow: ~1800ms */
+    }
+
     int32_t delta = (from_angle > closed_angle)
                         ? ((int32_t)from_angle - (int32_t)closed_angle)
                         : ((int32_t)closed_angle - (int32_t)from_angle);
-    int steps = (int)((delta * SERVO_CLOSE_FULL_SWEEP_STEPS + (int32_t)SERVO_MAX_DEGREE - 1) /
+    int steps = (int)((delta * full_sweep_steps + (int32_t)SERVO_MAX_DEGREE - 1) /
                       (int32_t)SERVO_MAX_DEGREE);
     if (steps < SERVO_CLOSE_MIN_STEPS) {
         steps = SERVO_CLOSE_MIN_STEPS;
     }
 
-    ESP_LOGI(TAG, "Soft-closing lid %u deg -> %u deg (%d steps, %lu ms)",
-             from_angle, closed_angle, steps, (unsigned long)(steps * SERVO_CLOSE_STEP_MS));
+    ESP_LOGI(TAG, "Soft-closing lid %u deg -> %u deg (%d steps, %lu ms, settle=%u ms)",
+             from_angle, closed_angle, steps, (unsigned long)(steps * SERVO_CLOSE_STEP_MS),
+             (unsigned)settle_ms);
 
     for (int i = 1; i <= steps; i++) {
         int32_t interp = (int32_t)from_angle +
@@ -132,8 +175,8 @@ esp_err_t servo_sg90_close_soft_and_detach(uint8_t from_angle, uint8_t closed_an
         vTaskDelay(pdMS_TO_TICKS(SERVO_CLOSE_STEP_MS));
     }
 
-    /* Mechanical settling delay (400 ms) before ultrasonic sensor fires */
-    vTaskDelay(pdMS_TO_TICKS(400));
+    /* Mechanical settling delay before ultrasonic sensor fires */
+    vTaskDelay(pdMS_TO_TICKS(settle_ms));
 
     /* Auto-detach PWM pulses to eliminate stall current and 5V rail noise */
     esp_err_t err = ledc_stop(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL, 0);

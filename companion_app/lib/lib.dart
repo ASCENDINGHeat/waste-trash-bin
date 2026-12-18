@@ -3,6 +3,7 @@ export 'package:fl_chart/fl_chart.dart';
 export 'package:flutter/material.dart';
 
 // Screen
+export 'screens/device_config_screen.dart';
 export 'screens/main_screen.dart';
 export 'screens/notification_screen.dart';
 export 'screens/settings_screen.dart';

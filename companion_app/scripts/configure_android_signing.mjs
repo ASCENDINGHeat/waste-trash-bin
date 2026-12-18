@@ -183,10 +183,10 @@ if (allSigningEnvSet) {
   fs.mkdirSync(appDir, { recursive: true });
   fs.writeFileSync(defaultKeystorePath, keystoreBytes);
   const propsContent = [
-    `storePassword=${escapePropValue(envStorePass)}`,
-    `keyPassword=${escapePropValue(envKeyPass)}`,
-    `keyAlias=${escapePropValue(envAlias)}`,
-    `storeFile=${defaultKeystoreName}`,
+    ['storePassword', escapePropValue(envStorePass)].join('='),
+    ['keyPassword', escapePropValue(envKeyPass)].join('='),
+    ['keyAlias', escapePropValue(envAlias)].join('='),
+    ['storeFile', defaultKeystoreName].join('='),
     '',
   ].join('\n');
   fs.writeFileSync(keyPropsPath, propsContent, 'utf8');

@@ -50,6 +50,10 @@ static int64_t s_last_activity_us = 0;
 static bool s_power_off = false;
 static bool s_display_sleeping = false;
 static bool s_hw_inverted = false;
+static uint8_t s_oled_contrast = 0xCF;
+static bool s_oled_flip_180 = false;
+static bool s_oled_global_invert = false;
+static bool s_oled_display_cfg_dirty = false;
 static bool s_oled_task_started = false;
 static SemaphoreHandle_t s_power_off_ack_sem = NULL;
 
@@ -206,7 +210,17 @@ static esp_err_t oled_hw_init(void)
         return err;
     }
 
-    static const uint8_t init_cmds[] = {
+    uint8_t contrast = 0xCF;
+    bool flip_180 = false;
+    bool global_invert = false;
+    taskENTER_CRITICAL(&s_hud_mux);
+    contrast = s_oled_contrast;
+    flip_180 = s_oled_flip_180;
+    global_invert = s_oled_global_invert;
+    s_oled_display_cfg_dirty = false;
+    taskEXIT_CRITICAL(&s_hud_mux);
+
+    uint8_t init_cmds[] = {
         0xAE,       /* Display OFF */
         0xD5, 0x80, /* Clock divide ratio / oscillator frequency */
         0xA8, 0x3F, /* Multiplex ratio = 64 - 1 */
@@ -214,14 +228,14 @@ static esp_err_t oled_hw_init(void)
         0x40,       /* Start line = 0 */
         0x8D, 0x14, /* Enable internal charge pump */
         0x20, 0x02, /* Page addressing mode (compatible with both SSD1306 and SH1106) */
-        0xA1,       /* Segment re-map (col 127 mapped to SEG0) */
-        0xC8,       /* COM output scan direction remapped */
+        (uint8_t)(flip_180 ? 0xA0 : 0xA1), /* Segment re-map */
+        (uint8_t)(flip_180 ? 0xC0 : 0xC8), /* COM output scan direction */
         0xDA, 0x12, /* COM pins hardware configuration for 128x64 */
-        0x81, 0xCF, /* Contrast control */
+        0x81, contrast, /* Contrast control */
         0xD9, 0xF1, /* Pre-charge period */
         0xDB, 0x40, /* VCOMH deselect level */
         0xA4,       /* Entire display ON follows RAM content */
-        0xA6,       /* Normal (non-inverted) display */
+        (uint8_t)(global_invert ? 0xA7 : 0xA6), /* Normal/Inverted display */
         0xAF        /* Display ON */
     };
 
@@ -245,7 +259,7 @@ static esp_err_t oled_hw_init(void)
     s_oled_addr = target_addr;
     s_oled_ready = true;
     s_oled_consec_errors = 0;
-    s_hw_inverted = false;
+    s_hw_inverted = global_invert;
 
     ESP_LOGI(TAG, "128x64 I2C OLED initialized at 0x%02X (SDA=GPIO %d, SCL=GPIO %d, %d Hz)",
              (unsigned)target_addr,
@@ -832,12 +846,36 @@ static void oled_anim_task(void *arg)
             }
         }
 
+        /* Apply runtime contrast/flip updates from Core 1 task */
+        bool apply_disp_cfg = false;
+        uint8_t target_contrast = 0xCF;
+        bool target_flip = false;
+        bool target_global_invert = false;
+        taskENTER_CRITICAL(&s_hud_mux);
+        target_global_invert = s_oled_global_invert;
+        if (s_oled_display_cfg_dirty) {
+            s_oled_display_cfg_dirty = false;
+            apply_disp_cfg = true;
+            target_contrast = s_oled_contrast;
+            target_flip = s_oled_flip_180;
+        }
+        taskEXIT_CRITICAL(&s_hud_mux);
+
+        if (apply_disp_cfg && s_oled_ready) {
+            uint8_t disp_cmds[] = {
+                0x81, target_contrast,
+                (uint8_t)(target_flip ? 0xA0 : 0xA1),
+                (uint8_t)(target_flip ? 0xC0 : 0xC8),
+            };
+            (void)oled_send_cmd_list(disp_cmds, sizeof(disp_cmds));
+        }
+
         /* Toggle 1 Hz hardware display inversion while on Full-Bin Alert screen */
         if (use_full_alert) {
             bool invert_phase = (((now_us / 1000000LL) % 2LL) == 1LL);
-            oled_set_hw_invert(invert_phase);
+            oled_set_hw_invert(invert_phase ^ target_global_invert);
         } else {
-            oled_set_hw_invert(false);
+            oled_set_hw_invert(target_global_invert);
         }
 
         /* Layer 2: Non-blocking centered warning popup modal overlay */
@@ -902,9 +940,15 @@ esp_err_t oled_dancing_cat_start(uint32_t sleep_timeout_s)
     taskEXIT_CRITICAL(&s_hud_mux);
 
     smartbin_config_t *cfg = app_config_get();
-    if (cfg != NULL && cfg->oled_ui_mode <= (uint8_t)OLED_UI_MODE_MASCOT_ONLY) {
+    if (cfg != NULL) {
         taskENTER_CRITICAL(&s_hud_mux);
-        s_ui_mode = (oled_ui_mode_t)cfg->oled_ui_mode;
+        if (cfg->oled_ui_mode <= (uint8_t)OLED_UI_MODE_MASCOT_ONLY) {
+            s_ui_mode = (oled_ui_mode_t)cfg->oled_ui_mode;
+        }
+        s_oled_contrast = cfg->oled_contrast;
+        s_oled_flip_180 = cfg->oled_flip_180;
+        s_oled_global_invert = cfg->oled_invert;
+        s_oled_display_cfg_dirty = false;
         taskEXIT_CRITICAL(&s_hud_mux);
     }
 
@@ -982,6 +1026,18 @@ void oled_dancing_cat_set_sleep_timeout(uint32_t sleep_timeout_s)
     int64_t now_us = esp_timer_get_time();
     taskENTER_CRITICAL(&s_hud_mux);
     s_sleep_timeout_s = sleep_timeout_s;
+    s_last_activity_us = now_us;
+    taskEXIT_CRITICAL(&s_hud_mux);
+}
+
+void oled_dancing_cat_set_display_config(uint8_t contrast, bool flip_180, bool global_invert)
+{
+    int64_t now_us = esp_timer_get_time();
+    taskENTER_CRITICAL(&s_hud_mux);
+    s_oled_contrast = contrast;
+    s_oled_flip_180 = flip_180;
+    s_oled_global_invert = global_invert;
+    s_oled_display_cfg_dirty = true;
     s_last_activity_us = now_us;
     taskEXIT_CRITICAL(&s_hud_mux);
 }
