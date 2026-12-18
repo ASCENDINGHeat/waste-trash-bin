@@ -55,7 +55,7 @@
 | **PIR Sensor (`HC-SR501`)** | Motion Trigger | `OUT` | **`GPIO 2`** (`RTC_GPIO2`) | Digital Input (3.3V HIGH on motion) | `esp_driver_gpio` (+ `esp_sleep` `ext0`) |
 | **Ultrasonic (`HC-SR04`)** | Trash Level Trigger | `TRIG` | **`GPIO 5`** | Digital Output ($10\text{ }\mu\text{s}$ pulse) | `esp_driver_gpio` / `esp_driver_rmt` |
 | **Ultrasonic (`HC-SR04`)** | Trash Level Echo | `ECHO` | **`GPIO 18`** | Digital Input (Pulse width) | `esp_driver_gpio` + `esp_timer` / `esp_driver_rmt` |
-| **Micro Servo (`SG90`)** | Lid Actuator | `PWM` | **`GPIO 21`** | 50 Hz PWM Output ($500\text{–}2500\text{ }\mu\text{s}$) | `esp_driver_ledc` |
+| **Micro Servo (`SG90`)** | Lid Actuator | `PWM` | **`GPIO 21`** | 50 Hz PWM Output ($600\text{–}2400\text{ }\mu\text{s}$, `XTAL` clock) | `esp_driver_ledc` |
 | **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SCL` | **`GPIO 6`** | Shared `I2C_NUM_0` Clock (`200 kHz` default, `50–400 kHz` Kconfig, `0x3C`/`0x3D`) | `esp_driver_i2c` (`i2c_bus.c`) |
 | **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SDA` | **`GPIO 7`** | Shared `I2C_NUM_0` Data (`200 kHz` default, `50–400 kHz` Kconfig, `0x3C`/`0x3D`) | `esp_driver_i2c` (`i2c_bus.c`) |
 | **Battery Monitor (`INA219`)** | 1S SoC & Current | `SCL`/`SDA` | **`GPIO 6`/`7`** | Shared `I2C_NUM_0` (`0x40`..`0x4F` auto-detect, `100 kHz` / `50 kHz` fallback, `R100`) | `esp_driver_i2c` (`battery_ina219.c`) |

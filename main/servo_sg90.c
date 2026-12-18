@@ -14,8 +14,8 @@ static const char *TAG = "servo_sg90";
 #define SERVO_PWM_FREQ_HZ     50
 #define SERVO_DUTY_RES        LEDC_TIMER_14_BIT
 #define SERVO_PERIOD_US       20000U
-#define SERVO_MIN_PULSE_US           500U
-#define SERVO_MAX_PULSE_US           2500U
+#define SERVO_MIN_PULSE_US           600U
+#define SERVO_MAX_PULSE_US           2400U
 #define SERVO_MAX_DEGREE             180U
 #define SERVO_BOOT_ALIGN_MS          450U
 #define SERVO_OPEN_FULL_SWEEP_MS     350U
@@ -69,7 +69,7 @@ esp_err_t servo_sg90_init(uint8_t initial_closed_angle)
         .duty_resolution  = SERVO_DUTY_RES,
         .timer_num        = SERVO_LEDC_TIMER,
         .freq_hz          = SERVO_PWM_FREQ_HZ,
-        .clk_cfg          = LEDC_AUTO_CLK,
+        .clk_cfg          = LEDC_USE_XTAL_CLK,
     };
     ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
 
