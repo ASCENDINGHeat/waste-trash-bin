@@ -34,7 +34,7 @@
 | :--- | :--- | :--- | :--- |
 | **`HC-SR501` PIR Motion ISR (`GPIO 2` / `RTC_GPIO2`)** | **Implemented** | [`trash_bin_fsm.c`](../main/trash_bin_fsm.c) (`pir_gpio_isr_handler`) | [01-hardware-and-pinout.md](./01-hardware-and-pinout.md), [02-functional-specification.md](./02-functional-specification.md) |
 | **PIR `1.5 s` Post-Close Blanking & `30 s` Stuck Cap** | **Implemented** | [`trash_bin_fsm.c`](../main/trash_bin_fsm.c) (`execute_lid_cycle`) | [02-functional-specification.md](./02-functional-specification.md) |
-| **`SG90` Servo `150 ms` Open, `500 ms` Soft Close & PWM Detach (`GPIO 21`)** | **Implemented** | [`servo_sg90.c`](../main/servo_sg90.c) (`servo_sg90_close_soft_and_detach`) | [02-functional-specification.md](./02-functional-specification.md) |
+| **`SG90` Servo `180°` Angle-Scaled Open (`350 ms`), Soft Close (`1000 ms`) & PWM Detach (`GPIO 21`)** | **Implemented** | [`servo_sg90.c`](../main/servo_sg90.c) (`servo_sg90_close_soft_and_detach`) | [02-functional-specification.md](./02-functional-specification.md) |
 | **`HC-SR04` 5-Ping Median Filter & Linear $10\text{–}30\text{ cm}$ Fill % (`GPIO 5, 18`)** | **Implemented** | [`ultrasonic_hcsr04.c`](../main/ultrasonic_hcsr04.c) (`ultrasonic_measure_median_cm`) | [02-functional-specification.md](./02-functional-specification.md) |
 | **Trigger Events (`boot`, `lid_close`, `periodic` 900s, `remote_cmd`)** | **Implemented** | [`trash_bin_fsm.c`](../main/trash_bin_fsm.c) (`execute_measurement_and_publish`) | [02-functional-specification.md](./02-functional-specification.md) |
 | **`WS2812B` RGB Status LED (`GPIO 48`, Green/Amber/Red + 5s Auto-Off, Blue BLE)** | **Implemented** | [`rgb_status.c`](../main/rgb_status.c) (`rgb_status_show_fill_level`) | [02-functional-specification.md](./02-functional-specification.md) |
@@ -69,7 +69,8 @@
 
 | Feature | Status | Verified Code Location | Documentation Reference |
 | :--- | :--- | :--- | :--- |
-| **`400 kHz` I2C Master OLED Driver (`SCL = GPIO 6`, `SDA = GPIO 7`)** | **Implemented** | [`oled_dancing_cat.c`](../main/oled_dancing_cat.c) (`oled_hw_init`) | [01-hardware-and-pinout.md](./01-hardware-and-pinout.md), [02-functional-specification.md](./02-functional-specification.md) |
+| **Shared `I2C_NUM_0` Master Bus + OLED Driver (`SCL = GPIO 6`, `SDA = GPIO 7`, `200 kHz` default, `0x3C`/`0x3D` fallback)** | **Implemented** | [`i2c_bus.c`](../main/i2c_bus.c), [`oled_dancing_cat.c`](../main/oled_dancing_cat.c) (`oled_hw_init`) | [01-hardware-and-pinout.md](./01-hardware-and-pinout.md), [02-functional-specification.md](./02-functional-specification.md) |
+| **1S Battery SoC Monitor (`INA219` `0x40..0x4F`, `100/50 kHz`, `2400 mAh` default, runtime recovery)** | **Implemented** | [`battery_ina219.c`](../main/battery_ina219.c), [`i2c_bus.c`](../main/i2c_bus.c) | [01-hardware-and-pinout.md](./01-hardware-and-pinout.md), [04-power-management-and-battery.md](./04-power-management-and-battery.md) |
 | **85-Frame Hololive Risu Animation Streamed from 8 MB Octal PSRAM (`15 FPS`)** | **Implemented** | [`oled_dancing_cat.c`](../main/oled_dancing_cat.c), [`dancing_cat_frames.h`](../main/dancing_cat_frames.h) | [02-functional-specification.md](./02-functional-specification.md) |
 | **Display Sleep Timeout (`0xAE` OFF / `0xAF` Wake on Activity)** | **Implemented** | [`oled_dancing_cat.c`](../main/oled_dancing_cat.c) (`oled_dancing_cat_set_sleep_timeout`) | [04-power-management-and-battery.md](./04-power-management-and-battery.md) |
 | **5x7 ASCII Font & Compositor Buffer (`oled_font5x7.h`, `s_composite_fb[1024]`)** | **Implemented** | [`oled_font5x7.h`](../main/oled_font5x7.h), [`oled_dancing_cat.c`](../main/oled_dancing_cat.c) | [07-smart-oled-hud-and-ui.md](./07-smart-oled-hud-and-ui.md) (§ 5–6) |
@@ -129,7 +130,7 @@ Gap B is **100% implemented, verified, and complete** for the `v2.0.0` release a
      - Sector erase (`0x1000`) and flash writing with boundary validation.
   3. **Embedded Tri-Mode Local LAN Server & mDNS (`main/lan_server.h`, `main/lan_server.c`)**:
      - Embedded `esp_http_server` on port 80 launched on `IP_EVENT_STA_GOT_IP`.
-     - mDNS responder broadcasting `_waste._tcp` on port 80 under hostname `smartbin_s3_<mac>`.
+     - mDNS responder broadcasting `_waste._tcp` on port 80 under hostname `smartbin_s3_<mac6>` with TXT records (`version=2.0.0`, `proto=v2`, `device_id=smartbin_s3_<mac6>`, `type=receptacle`).
      - High-speed REST API: `GET /api/status`, `POST /api/oled/upload`, `POST /api/oled/reset`, `POST /api/lid`, `POST /api/measure`, and `POST /api/config`.
   4. **Multi-Transport Upload & Remote Commands (`main/net_ble_mqtt.c`)**:
      - BLE GATT characteristic `0xFF07` (UUID `0000ff07-0000-1000-8000-00805f9b34fb`) supporting 244-byte chunked streaming with progressive reassembly and real-time OLED upload progress HUD display.
@@ -147,7 +148,7 @@ Gap B is **100% implemented, verified, and complete** for the `v2.0.0` release a
   7. **Deterministic Verification Suite (`tools/`)**:
      - `tools/verify_gap_b.mjs`: 30-assertion deterministic test suite covering binary container, CRC32 vectors, corner-case rejection, BLE/HTTP streaming simulation, and static code compliance.
      - `tools/verify_partitions.mjs`: 8-assertion partition geometry and alignment verifier.
-     - `companion_app/test/widget_test.dart`: 16 automated unit and widget tests across 7 test groups covering `.wbin` packing, IEEE 802.3 CRC32 vectors, Tri-Mode fallback precedence, and upload UI flows.
+     - `companion_app/test/widget_test.dart`: 23 automated unit and widget tests across 8 test groups covering `.wbin` packing, IEEE 802.3 CRC32 vectors, Tri-Mode fallback & pinning, multi-device isolation/migration, and upload/connectivity UI flows.
 
 ### Gap C — Minor Documentation & Schema Alignments (**Partially Resolved in `v2.0.0`**)
 - **MQTT `configure` Schema Unified**: Both firmware (`net_ble_mqtt.c`) and mobile model (`telemetry.dart`) support `"oled_sleep_timeout_s": <int>` and `"oled_ui_mode": "hud_mascot" | "split_dashboard" | "mascot_only"`, fully documented in [`docs/03-connectivity-ble-and-mqtt.md`](./03-connectivity-ble-and-mqtt.md) § 3.3.

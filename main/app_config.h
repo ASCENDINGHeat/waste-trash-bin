@@ -45,11 +45,13 @@ typedef struct {
     uint32_t periodic_interval_s;  /* Default: 900 s (15 min)  */
     uint32_t oled_sleep_timeout_s; /* 0 = Always On, >0 = sleep timeout */
     uint8_t oled_ui_mode;          /* 0 = hud_mascot, 1 = split_dashboard, 2 = mascot_only */
-    uint8_t servo_open_angle;      /* Default: 90 deg */
-    uint8_t servo_closed_angle;    /* Default: 0 deg  */
+    uint8_t servo_open_angle;      /* Default: 180 deg */
+    uint8_t servo_closed_angle;    /* Default: 0 deg   */
     uint8_t hold_open_s;           /* Default: 3 s    */
     uint32_t open_cycles;          /* Persisted total lid open counter */
     bool deep_sleep_enabled;       /* Deep sleep between events */
+    uint16_t batt_capacity_mah;    /* Nominal 1S cell capacity in mAh */
+    uint8_t batt_low_pct;          /* Low-battery warning threshold (%) */
 } smartbin_config_t;
 
 /**
@@ -64,6 +66,12 @@ typedef struct {
     uint32_t open_cycles;
     int8_t wifi_rssi;
     uint32_t uptime_s;
+    bool battery_present;
+    uint8_t battery_pct;
+    float battery_v;
+    float battery_ma;
+    bool battery_charging;
+    bool battery_low;
 } smartbin_telemetry_t;
 
 /**
@@ -82,7 +90,22 @@ esp_err_t app_config_save(const smartbin_config_t *cfg);
 uint32_t app_config_increment_cycles(smartbin_config_t *cfg);
 
 /**
- * @brief Get global mutable configuration pointer (thread-safe accessor)
+ * @brief Acquire recursive mutex protecting the global configuration struct
+ */
+void app_config_lock(void);
+
+/**
+ * @brief Release recursive mutex protecting the global configuration struct
+ */
+void app_config_unlock(void);
+
+/**
+ * @brief Copy a thread-safe snapshot of the global configuration struct
+ */
+void app_config_get_snapshot(smartbin_config_t *out_cfg);
+
+/**
+ * @brief Get global mutable configuration pointer (hold app_config_lock() when mutating)
  */
 smartbin_config_t *app_config_get(void);
 

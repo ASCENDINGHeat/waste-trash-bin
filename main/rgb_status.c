@@ -47,8 +47,8 @@ esp_err_t rgb_status_init(void)
     };
 
     led_strip_rmt_config_t rmt_config = {
-        .clk_src = RMT_CLK_SRC_DEFAULT,
-        .resolution_hz = 10 * 1000 * 1000, /* 10 MHz */
+        .clk_src = RMT_CLK_SRC_XTAL,
+        .resolution_hz = 10 * 1000 * 1000, /* 10 MHz (40 MHz XTAL / 4, immune to APB DFS) */
         .mem_block_symbols = 64,
         .flags = {
             .with_dma = false,

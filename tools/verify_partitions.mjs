@@ -55,7 +55,7 @@ export function parseSizeOrOffset(str) {
     if (unit === "G") return Math.round(val * 1024 * 1024 * 1024);
     return Math.round(val);
   }
-  return parseInt(trimmed, 10);
+  return NaN;
 }
 
 /**
@@ -427,20 +427,20 @@ function main() {
 
   // Print formatted partition table
   console.log("\nPartition Layout Audit:");
-  console.log("┌────────────────┬────────┬──────────┬──────────────┬──────────────┬────────────────┐");
-  console.log("│ Name           │ Type   │ SubType  │ Offset       │ Size         │ End            │");
-  console.log("├────────────────┼────────┼──────────┼──────────────┼──────────────┼────────────────┤");
+  console.log("┌────────────────┬────────┬──────────┬────────────────────┬────────────────────┬────────────────┐");
+  console.log("│ Name           │ Type   │ SubType  │ Offset             │ Size               │ End            │");
+  console.log("├────────────────┼────────┼──────────┼────────────────────┼────────────────────┼────────────────┤");
 
   for (const p of partitions) {
     const nameStr = p.name.padEnd(14);
     const typeStr = p.type.padEnd(6);
     const subStr = p.subTypeRaw.padEnd(8);
-    const offStr = `0x${p.offset.toString(16).padStart(6, "0")} (${(p.offset / 1024).toFixed(0)}KB)`.padEnd(12);
-    const sizeStr = `0x${p.size.toString(16).padStart(6, "0")} (${(p.size / 1024).toFixed(0)}KB)`.padEnd(12);
+    const offStr = `0x${p.offset.toString(16).padStart(6, "0")} (${(p.offset / 1024).toFixed(0)}KB)`.padEnd(18);
+    const sizeStr = `0x${p.size.toString(16).padStart(6, "0")} (${(p.size / 1024).toFixed(0)}KB)`.padEnd(18);
     const endStr = `0x${p.end.toString(16).padStart(6, "0")}`.padEnd(14);
     console.log(`│ ${nameStr} │ ${typeStr} │ ${subStr} │ ${offStr} │ ${sizeStr} │ ${endStr} │`);
   }
-  console.log("└────────────────┴────────┴──────────┴──────────────┴──────────────┴────────────────┘");
+  console.log("└────────────────┴────────┴──────────┴────────────────────┴────────────────────┴────────────────┘");
 
   // Output warnings if any
   if (result.warnings.length > 0) {

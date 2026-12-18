@@ -270,13 +270,15 @@ class TestRunner {
       const vectorInput = Buffer.from("123456789", "ascii");
       const computed = computeCrc32Ieee(vectorInput);
       const expected = 0xCBF43926;
-      const zlibCrc = zlib.crc32(vectorInput) >>> 0;
-      const pass = (computed === expected) && (computed === zlibCrc);
+      const hasZlibCrc32 = typeof zlib.crc32 === "function";
+      const zlibCrc = hasZlibCrc32 ? (zlib.crc32(vectorInput) >>> 0) : null;
+      const pass = (computed === expected) && (!hasZlibCrc32 || computed === zlibCrc);
+      const zlibInfo = hasZlibCrc32 ? `0x${zlibCrc.toString(16)}` : "N/A (Node < 22.2)";
       this.record(
         "tier1",
         'IEEE 802.3 CRC32 check vector "123456789" -> 0xCBF43926',
         pass,
-        `Computed: 0x${computed.toString(16)}, Expected: 0x${expected.toString(16)}, Node zlib: 0x${zlibCrc.toString(16)}`
+        `Computed: 0x${computed.toString(16)}, Expected: 0x${expected.toString(16)}, Node zlib: ${zlibInfo}`
       );
     }
 
@@ -586,9 +588,11 @@ class TestRunner {
       // Simulate variable HTTP TCP stream chunks (512B, 1024B, 2048B, etc.)
       const packetSizes = [512, 1024, 768, 2048, 512, 272];
       let offset = 0;
+      let pktIdx = 0;
       const incomingChunks = [];
-      for (const sz of packetSizes) {
-        if (offset >= sourceWbin.length) break;
+      while (offset < sourceWbin.length) {
+        const sz = packetSizes[pktIdx % packetSizes.length];
+        pktIdx++;
         const slice = sourceWbin.subarray(offset, Math.min(sourceWbin.length, offset + sz));
         incomingChunks.push(slice);
         offset += slice.length;
@@ -653,7 +657,7 @@ class TestRunner {
         this.record("tier4", "companion_app/pubspec.yaml existence", false, `File not found: ${pubspecPath}`);
       } else {
         const content = fs.readFileSync(pubspecPath, "utf8");
-        const hasVersion2 = /^version:\s*2\.0\.0\+/m.test(content);
+        const hasVersion2 = /^version:\s*[2-9]\.\d+\.\d+\+/m.test(content);
         const hasHttp = /^\s*http:\s*\S+/m.test(content);
         const hasImage = /^\s*image:\s*\S+/m.test(content);
         const hasFilePicker = /^\s*file_picker:\s*\S+/m.test(content);
@@ -687,7 +691,10 @@ class TestRunner {
 
       for (const rel of cFiles) {
         const fullPath = path.resolve(rootDir, rel);
-        if (!fs.existsSync(fullPath)) continue;
+        if (!fs.existsSync(fullPath)) {
+          violations.push(`${rel}: expected source file is missing`);
+          continue;
+        }
         totalChecked++;
         const content = fs.readFileSync(fullPath, "utf8");
 
@@ -697,8 +704,8 @@ class TestRunner {
           violations.push(`${rel}: uses unbounded sprintf() instead of snprintf()`);
         }
 
-        // Check for PRIu32 compliance in ESP_LOG calls with 32-bit partition/CRC values
-        if (rel.includes("anim_storage") && content.includes("ESP_LOG")) {
+        // Check for PRIu32 compliance in ESP_LOG calls across all audited C sources
+        if (rel.endsWith(".c") && content.includes("ESP_LOG")) {
           const usesIntTypes = content.includes("<inttypes.h>");
           if (!usesIntTypes) {
             violations.push(`${rel}: formatted logging without <inttypes.h>`);
@@ -706,7 +713,7 @@ class TestRunner {
         }
       }
 
-      const pass = (totalChecked > 0) && (violations.length === 0);
+      const pass = (totalChecked === cFiles.length) && (violations.length === 0);
       this.record(
         "tier4",
         `C source audit: Picolibc <inttypes.h>/PRIu32 formatting and safe bounded snprintf in active sources (${totalChecked} files audited)`,
@@ -793,7 +800,18 @@ class TestRunner {
         this.record("tier4", "partitions.csv exists", false, "File missing");
       } else {
         const content = fs.readFileSync(partPath, "utf8");
-        const hasAnim = content.includes("anim_data") && content.includes("0x310000") && content.includes("0x100000");
+        const activeLines = content
+          .split(/\r?\n/)
+          .map((l) => l.split("#")[0].trim())
+          .filter(Boolean);
+        const hasAnim = activeLines.some((line) => {
+          const cols = line.split(",").map((c) => c.trim());
+          return (
+            cols[0] === "anim_data" &&
+            cols[3]?.toLowerCase() === "0x310000" &&
+            cols[4]?.toLowerCase() === "0x100000"
+          );
+        });
         this.record("tier4", "partitions.csv defines valid anim_data partition (0x310000, 1MB)", hasAnim);
       }
     }
