@@ -55,9 +55,10 @@
 | **PIR Sensor (`HC-SR501`)** | Motion Trigger | `OUT` | **`GPIO 2`** (`RTC_GPIO2`) | Digital Input (3.3V HIGH on motion) | `esp_driver_gpio` (+ `esp_sleep` `ext0`) |
 | **Ultrasonic (`HC-SR04`)** | Trash Level Trigger | `TRIG` | **`GPIO 5`** | Digital Output ($10\text{ }\mu\text{s}$ pulse) | `esp_driver_gpio` / `esp_driver_rmt` |
 | **Ultrasonic (`HC-SR04`)** | Trash Level Echo | `ECHO` | **`GPIO 18`** | Digital Input (Pulse width) | `esp_driver_gpio` + `esp_timer` / `esp_driver_rmt` |
-| **Micro Servo (`SG90`)** | Lid Actuator | `PWM` | **`GPIO 21`** | 50 Hz PWM Output ($500\text{–}2500\text{ }\mu\text{s}$) | `esp_driver_ledc` |
-| **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SCL` | **`GPIO 6`** | I2C Master Clock (400 kHz) | `esp_driver_i2c` (`driver/i2c_master.h`) |
-| **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SDA` | **`GPIO 7`** | I2C Master Data (400 kHz) | `esp_driver_i2c` (`driver/i2c_master.h`) |
+| **Micro Servo (`SG90`)** | Lid Actuator | `PWM` | **`GPIO 21`** | 50 Hz PWM Output ($600\text{–}2400\text{ }\mu\text{s}$, `XTAL` clock) | `esp_driver_ledc` |
+| **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SCL` | **`GPIO 6`** | Shared `I2C_NUM_0` Clock (`200 kHz` default, `50–400 kHz` Kconfig, `0x3C`/`0x3D`) | `esp_driver_i2c` (`i2c_bus.c`) |
+| **I2C OLED (`SSD1306`)** | Dancing Cat GIF | `SDA` | **`GPIO 7`** | Shared `I2C_NUM_0` Data (`200 kHz` default, `50–400 kHz` Kconfig, `0x3C`/`0x3D`) | `esp_driver_i2c` (`i2c_bus.c`) |
+| **Battery Monitor (`INA219`)** | 1S SoC & Current | `SCL`/`SDA` | **`GPIO 6`/`7`** | Shared `I2C_NUM_0` (`0x40`..`0x4F` auto-detect, `100 kHz` / `50 kHz` fallback, `R100`) | `esp_driver_i2c` (`battery_ina219.c`) |
 | **Onboard RGB (`WS2812B`)** | Bin & BLE Status | `DIN` | **`GPIO 48`** | RMT Addressable LED | `esp_driver_rmt` + `espressif/led_strip` |
 | **5V Rail Gate (Optional)** | Battery Saver | `EN` | **`GPIO 4`** *(optional)* | Digital Output (HIGH = 5V ON) | `esp_driver_gpio` |
 
@@ -68,5 +69,10 @@
    - Standard 5V `HC-SR04` modules output $5\text{ V}$ on `ECHO`. Because ESP32-S3 GPIOs are $3.3\text{ V}$ only, place a simple resistor voltage divider ($1\text{ k}\Omega$ series from `ECHO` to `GPIO 18`, and $2\text{ k}\Omega$ from `GPIO 18` to `GND`) or use a $3.3\text{ V}$-compatible `HC-SR04P` / `RCWL-1601`.
 2. **Servo 5V Decoupling (`SG90` on `GPIO 21`)**:
    - Place a **$470\text{ }\mu\text{F}\text{–}1000\text{ }\mu\text{F}$ electrolytic capacitor** across `5V` and `GND` near the `SG90` connector to prevent servo startup current spikes ($400\text{–}650\text{ mA}$) from dipping the 5V rail and false-triggering the `HC-SR501` PIR sensor or resetting the MCU.
-3. **I2C Pull-Ups (`GPIO 6` & `GPIO 7`)**:
-   - Enable internal pull-ups (`flags.enable_internal_pullup = true` in `i2c_master_bus_config_t`); most breakout OLED modules also include onboard $4.7\text{ k}\Omega$ pull-up resistors to `3V3`.
+3. **I2C Pull-Ups & Shared Bus Coordination (`GPIO 6` & `GPIO 7`)**:
+   - `i2c_bus.c` enables internal pull-ups (`flags.enable_internal_pullup = true`), waits `100 ms` at boot for slave rails to settle, coordinates Core 0 (`INA219`) and Core 1 (`OLED`) via a recursive bus mutex, and runs `i2c_master_bus_reset()` on NACK/recovery.
+   - OLED defaults to `200 kHz` (`CONFIG_SMARTBIN_OLED_I2C_FREQ_HZ`) for breadboard/shared-bus margin; lower to `100 kHz` on long/noisy jumper wires, or add external $4.7\text{ k}\Omega$ pull-ups to `3V3` if running at `400 kHz`.
+4. **INA219 High-Side 1S Battery Wiring (`0x40`, `R100` Shunt)**:
+   - Place the INA219 **between the 1S cell (or BMS `OUT+`) and the 5V boost converter input** so it measures the true `3.0V–4.2V` battery voltage and real battery-side current (including boost losses): `1S Battery (+) -> VIN+`, `VIN- -> Boost IN+`.
+   - Power `INA219 VCC` from ESP32-S3 **`3V3`** (never `5V`, since ESP32-S3 I2C pins are 3.3V only) and tie `INA219 GND` to the common ground shared by the 1S battery `(-)` (BMS `OUT-`), boost `IN-`/`OUT-`, and MCU `GND`.
+   - If the INA219 is not connected (e.g., USB-only bench testing), firmware gracefully disables battery telemetry (`battery_present: false`) and periodically re-probes every `15 s` for hot-plug/late-wake recovery.

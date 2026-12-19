@@ -15,10 +15,13 @@ extern "C" {
 esp_err_t rgb_status_init(void);
 
 /**
- * @brief Display trash bin fill-level status color for 5 seconds (then turn off to save battery):
- *        < 50%  -> Green
- *        50-84% -> Yellow/Amber
- *        >= 85% -> Red
+ * @brief Update runtime RGB status LED configuration
+ */
+void rgb_status_update_config(bool enabled, uint8_t brightness_pct, uint8_t hold_s,
+                              uint8_t near_full_pct, uint8_t full_alert_pct);
+
+/**
+ * @brief Display trash bin fill-level status color for configured hold duration
  */
 void rgb_status_show_fill_level(uint8_t fill_percent);
 

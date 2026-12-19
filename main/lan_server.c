@@ -1,17 +1,24 @@
 #include "lan_server.h"
 #include "anim_storage.h"
 #include "oled_dancing_cat.h"
-#include "trash_bin_fsm.h"
+#include "battery_ina219.h"
+#include "rgb_status.h"
 #include "servo_sg90.h"
+#include "ultrasonic_hcsr04.h"
+#include "trash_bin_fsm.h"
 #include "app_config.h"
 #include "net_ble_mqtt.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_http_server.h"
 #include "mdns.h"
 #include "esp_mac.h"
@@ -24,11 +31,54 @@
 
 static const char *TAG = "lan_server";
 
+#define HTTP_RECV_MAX_TIMEOUT_RETRIES 3
+#define WBIN_MAX_UPLOAD_BYTES         (sizeof(wbin_header_t) + ((size_t)WBIN_MAX_FRAMES * WBIN_FRAME_BYTES))
+
 static httpd_handle_t s_server = NULL;
 static bool s_mdns_initialized = false;
 static char s_device_id[32] = "smartbin_s3";
+static SemaphoreHandle_t s_srv_mutex = NULL;
+static StaticSemaphore_t s_srv_mutex_buf;
+static portMUX_TYPE s_srv_init_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* ---------------- Helper Utilities ---------------- */
+
+static SemaphoreHandle_t get_srv_mutex(void)
+{
+    if (s_srv_mutex == NULL) {
+        taskENTER_CRITICAL(&s_srv_init_mux);
+        if (s_srv_mutex == NULL) {
+            s_srv_mutex = xSemaphoreCreateMutexStatic(&s_srv_mutex_buf);
+        }
+        taskEXIT_CRITICAL(&s_srv_init_mux);
+    }
+    return s_srv_mutex;
+}
+
+static const char *trigger_to_str(smartbin_trigger_t t)
+{
+    switch (t) {
+        case TRIGGER_LID_CLOSE:  return "lid_close";
+        case TRIGGER_PERIODIC:   return "periodic";
+        case TRIGGER_REMOTE_CMD: return "remote_cmd";
+        case TRIGGER_BOOT:       return "boot";
+        default:                 return "unknown";
+    }
+}
+
+static const char *lid_state_to_str(smartbin_lid_state_t st)
+{
+    switch (st) {
+        case LID_STATE_CLOSED:    return "closed";
+        case LID_STATE_OPENING:   return "opening";
+        case LID_STATE_OPEN_HOLD: return "open";
+        case LID_STATE_CLOSING:   return "closing";
+        case LID_STATE_SETTLING:  return "settling";
+        case LID_STATE_MEASURING: return "measuring";
+        case LID_STATE_COOLDOWN:  return "cooldown";
+        default:                  return "unknown";
+    }
+}
 
 static void get_sta_ip_str(char *out_ip, size_t max_len)
 {
@@ -55,6 +105,10 @@ static esp_err_t send_json_response(httpd_req_t *req, const char *json_str, int 
 
     if (status_code == 400) {
         httpd_resp_set_status(req, "400 Bad Request");
+    } else if (status_code == 408) {
+        httpd_resp_set_status(req, "408 Request Timeout");
+    } else if (status_code == 413) {
+        httpd_resp_set_status(req, "413 Payload Too Large");
     } else if (status_code == 500) {
         httpd_resp_set_status(req, "500 Internal Server Error");
     } else {
@@ -62,6 +116,47 @@ static esp_err_t send_json_response(httpd_req_t *req, const char *json_str, int 
     }
 
     return httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+}
+
+static bool recv_json_body(httpd_req_t *req, char *buf, size_t buf_size,
+                           int *out_err_status, const char **out_err_json)
+{
+    size_t content_len = req->content_len;
+    if (content_len == 0) {
+        *out_err_status = 400;
+        *out_err_json = "{\"error\":\"empty_body\"}";
+        return false;
+    }
+    if (content_len >= buf_size) {
+        *out_err_status = 413;
+        *out_err_json = "{\"error\":\"payload_too_large\"}";
+        return false;
+    }
+
+    size_t received = 0;
+    int timeout_retries = 0;
+    while (received < content_len) {
+        int ret = httpd_req_recv(req, buf + received, content_len - received);
+        if (ret > 0) {
+            received += (size_t)ret;
+            timeout_retries = 0;
+            continue;
+        }
+        if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeout_retries <= HTTP_RECV_MAX_TIMEOUT_RETRIES) {
+                continue;
+            }
+            *out_err_status = 408;
+            *out_err_json = "{\"error\":\"request_timeout\"}";
+            return false;
+        }
+        *out_err_status = 400;
+        *out_err_json = "{\"error\":\"incomplete_body\"}";
+        return false;
+    }
+
+    buf[received] = '\0';
+    return true;
 }
 
 /* ---------------- REST API Handlers ---------------- */
@@ -75,11 +170,22 @@ static esp_err_t api_status_get_handler(httpd_req_t *req)
     char ip_str[32];
     get_sta_ip_str(ip_str, sizeof(ip_str));
 
-    smartbin_config_t *cfg = app_config_get();
+    smartbin_config_t cfg;
+    app_config_get_snapshot(&cfg);
     int8_t rssi = net_ble_mqtt_get_rssi();
     uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
     bool is_custom = oled_dancing_cat_is_custom_anim();
     uint16_t num_frames = oled_dancing_cat_get_num_frames();
+    battery_status_t batt;
+    battery_ina219_get_status(&batt);
+
+    smartbin_telemetry_t telem;
+    if (!trash_bin_fsm_get_latest_telemetry(&telem)) {
+        memset(&telem, 0, sizeof(telem));
+        telem.trigger = TRIGGER_BOOT;
+        telem.distance_cm = cfg.empty_dist_cm;
+        telem.lid_state = LID_STATE_CLOSED;
+    }
 
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
@@ -89,15 +195,24 @@ static esp_err_t api_status_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "status", "ok");
     cJSON_AddStringToObject(root, "device_id", s_device_id);
     cJSON_AddStringToObject(root, "ip", ip_str);
+    cJSON_AddStringToObject(root, "trigger", trigger_to_str(telem.trigger));
+    cJSON_AddNumberToObject(root, "fill_percent", telem.fill_percent);
+    cJSON_AddNumberToObject(root, "distance_cm", (double)lroundf(telem.distance_cm * 10.0f) / 10.0);
+    cJSON_AddBoolToObject(root, "full_alert", telem.full_alert);
+    cJSON_AddStringToObject(root, "lid_state", lid_state_to_str(telem.lid_state));
     cJSON_AddNumberToObject(root, "wifi_rssi", rssi);
     cJSON_AddNumberToObject(root, "uptime_s", uptime_s);
-    cJSON_AddNumberToObject(root, "open_cycles", cfg->open_cycles);
+    cJSON_AddNumberToObject(root, "open_cycles", cfg.open_cycles);
     cJSON_AddBoolToObject(root, "anim_custom", is_custom);
     cJSON_AddStringToObject(root, "anim_source", is_custom ? "custom" : "default");
     cJSON_AddNumberToObject(root, "anim_frames", num_frames);
-    cJSON_AddNumberToObject(root, "periodic_interval_s", cfg->periodic_interval_s);
-    cJSON_AddNumberToObject(root, "oled_sleep_timeout_s", cfg->oled_sleep_timeout_s);
-    cJSON_AddNumberToObject(root, "oled_ui_mode", cfg->oled_ui_mode);
+    cJSON_AddBoolToObject(root, "battery_present", batt.present);
+    cJSON_AddNumberToObject(root, "battery_pct", batt.soc_pct);
+    cJSON_AddNumberToObject(root, "battery_v", (double)lroundf(batt.voltage_v * 100.0f) / 100.0);
+    cJSON_AddNumberToObject(root, "battery_ma", (double)lroundf(batt.current_ma * 10.0f) / 10.0);
+    cJSON_AddBoolToObject(root, "battery_charging", batt.charging);
+    cJSON_AddBoolToObject(root, "battery_low", batt.low_battery);
+    app_config_append_to_json(root, &cfg);
 
     char *json_out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -126,10 +241,10 @@ static esp_err_t api_oled_upload_post_handler(httpd_req_t *req)
         return send_json_response(req, "{\"error\":\"truncated_header\"}", 400);
     }
 
-    /* anim_data partition size is 1MB = 1048576 bytes; max allowed .wbin is 16 + 512*1024 = 524304 bytes */
-    if (total_len > 1048576) {
-        ESP_LOGE(TAG, "Upload payload exceeds partition capacity: %zu bytes", total_len);
-        return send_json_response(req, "{\"error\":\"payload_overflow\"}", 400);
+    /* Max allowed .wbin is sizeof(wbin_header_t) + WBIN_MAX_FRAMES * WBIN_FRAME_BYTES = 524304 bytes */
+    if (total_len > WBIN_MAX_UPLOAD_BYTES) {
+        ESP_LOGE(TAG, "Upload payload exceeds max .wbin size: %zu > %zu bytes", total_len, WBIN_MAX_UPLOAD_BYTES);
+        return send_json_response(req, "{\"error\":\"payload_overflow\"}", 413);
     }
 
     /* Allocate staging buffer in 8 MB Octal PSRAM */
@@ -145,6 +260,7 @@ static esp_err_t api_oled_upload_post_handler(httpd_req_t *req)
     oled_hud_set_upload_progress(true, 0, "HTTP");
 
     size_t received = 0;
+    int timeout_retries = 0;
     while (received < total_len) {
         int to_read = (int)(total_len - received);
         if (to_read > 4096) {
@@ -154,7 +270,14 @@ static esp_err_t api_oled_upload_post_handler(httpd_req_t *req)
         int ret = httpd_req_recv(req, (char *)(staging_buf + received), (size_t)to_read);
         if (ret <= 0) {
             if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
-                continue;
+                if (++timeout_retries <= HTTP_RECV_MAX_TIMEOUT_RETRIES) {
+                    continue;
+                }
+                ESP_LOGE(TAG, "HTTP upload timed out after %d retries at %zu / %zu bytes",
+                         HTTP_RECV_MAX_TIMEOUT_RETRIES, received, total_len);
+                oled_hud_set_upload_progress(false, 0, NULL);
+                heap_caps_free(staging_buf);
+                return send_json_response(req, "{\"error\":\"upload_timeout\"}", 408);
             }
             ESP_LOGE(TAG, "HTTP upload stream aborted at %zu / %zu bytes (err=%d)", received, total_len, ret);
             oled_hud_set_upload_progress(false, 0, NULL);
@@ -162,6 +285,7 @@ static esp_err_t api_oled_upload_post_handler(httpd_req_t *req)
             return send_json_response(req, "{\"error\":\"stream_aborted\"}", 500);
         }
 
+        timeout_retries = 0;
         received += (size_t)ret;
         uint8_t pct = (uint8_t)((received * 100ULL) / total_len);
         oled_hud_set_upload_progress(true, pct, "HTTP");
@@ -172,7 +296,9 @@ static esp_err_t api_oled_upload_post_handler(httpd_req_t *req)
     memcpy(&hdr, staging_buf, sizeof(hdr));
 
     if (memcmp(hdr.magic, WBIN_MAGIC, 4) != 0) {
-        ESP_LOGE(TAG, "Invalid magic: %.4s", hdr.magic);
+        ESP_LOGE(TAG, "Invalid magic: %02X %02X %02X %02X",
+                 (unsigned char)hdr.magic[0], (unsigned char)hdr.magic[1],
+                 (unsigned char)hdr.magic[2], (unsigned char)hdr.magic[3]);
         oled_hud_set_upload_progress(false, 0, NULL);
         heap_caps_free(staging_buf);
         return send_json_response(req, "{\"error\":\"invalid_magic\"}", 400);
@@ -222,9 +348,13 @@ static esp_err_t api_oled_upload_post_handler(httpd_req_t *req)
     }
 
     /* Reload new animation in Core 1 OLED task */
-    oled_dancing_cat_reload_anim();
+    err = oled_dancing_cat_reload_anim();
     oled_hud_set_upload_progress(false, 0, NULL);
     heap_caps_free(staging_buf);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to reload animation into OLED PSRAM: %s", esp_err_to_name(err));
+        return send_json_response(req, "{\"error\":\"reload_failed\"}", 500);
+    }
 
     char resp_buf[128];
     snprintf(resp_buf, sizeof(resp_buf),
@@ -259,16 +389,11 @@ static esp_err_t api_oled_reset_post_handler(httpd_req_t *req)
 static esp_err_t api_lid_post_handler(httpd_req_t *req)
 {
     char body[256];
-    size_t recv_len = req->content_len;
-    if (recv_len >= sizeof(body)) {
-        recv_len = sizeof(body) - 1;
+    int err_status = 400;
+    const char *err_json = "{\"error\":\"empty_body\"}";
+    if (!recv_json_body(req, body, sizeof(body), &err_status, &err_json)) {
+        return send_json_response(req, err_json, err_status);
     }
-
-    int ret = httpd_req_recv(req, body, recv_len);
-    if (ret <= 0) {
-        return send_json_response(req, "{\"error\":\"empty_body\"}", 400);
-    }
-    body[ret] = '\0';
 
     cJSON *root = cJSON_Parse(body);
     if (root == NULL) {
@@ -286,13 +411,20 @@ static esp_err_t api_lid_post_handler(httpd_req_t *req)
     }
 
     const char *action = action_item->valuestring;
-    smartbin_config_t *cfg = app_config_get();
+    smartbin_config_t cfg;
+    app_config_get_snapshot(&cfg);
 
     if (strcmp(action, "open") == 0 || strcmp(action, "open_lid") == 0) {
         const cJSON *hold_item = cJSON_GetObjectItemCaseSensitive(root, "hold_s");
-        uint8_t hold_s = (hold_item != NULL && cJSON_IsNumber(hold_item))
-                             ? (uint8_t)hold_item->valueint
-                             : cfg->hold_open_s;
+        int hold_val = (hold_item != NULL && cJSON_IsNumber(hold_item))
+                           ? hold_item->valueint
+                           : (int)cfg.hold_open_s;
+        if (hold_val < 1) {
+            hold_val = 1;
+        } else if (hold_val > 60) {
+            hold_val = 60;
+        }
+        uint8_t hold_s = (uint8_t)hold_val;
         cJSON_Delete(root);
 
         trash_bin_fsm_trigger_remote_open(hold_s);
@@ -300,8 +432,8 @@ static esp_err_t api_lid_post_handler(httpd_req_t *req)
         return send_json_response(req, "{\"status\":\"ok\",\"lid_state\":\"opening\"}", 200);
     } else if (strcmp(action, "close") == 0 || strcmp(action, "close_lid") == 0) {
         cJSON_Delete(root);
-        servo_sg90_close_soft_and_detach(cfg->servo_open_angle, cfg->servo_closed_angle);
-        ESP_LOGI(TAG, "LAN HTTP triggered soft lid close");
+        trash_bin_fsm_trigger_remote_close();
+        ESP_LOGI(TAG, "LAN HTTP triggered FSM remote lid close");
         return send_json_response(req, "{\"status\":\"ok\",\"lid_state\":\"closing\"}", 200);
     }
 
@@ -322,68 +454,145 @@ static esp_err_t api_measure_post_handler(httpd_req_t *req)
 
 /**
  * @brief POST /api/config
- * Updates configuration parameters.
+ * Updates partial or full configuration parameters and persists to NVS.
  */
 static esp_err_t api_config_post_handler(httpd_req_t *req)
 {
-    char body[512];
-    size_t recv_len = req->content_len;
-    if (recv_len >= sizeof(body)) {
-        recv_len = sizeof(body) - 1;
+    char body[1024];
+    int err_status = 400;
+    const char *err_json = "{\"error\":\"empty_body\"}";
+    if (!recv_json_body(req, body, sizeof(body), &err_status, &err_json)) {
+        return send_json_response(req, err_json, err_status);
     }
-
-    int ret = httpd_req_recv(req, body, recv_len);
-    if (ret <= 0) {
-        return send_json_response(req, "{\"error\":\"empty_body\"}", 400);
-    }
-    body[ret] = '\0';
 
     cJSON *root = cJSON_Parse(body);
     if (root == NULL) {
         return send_json_response(req, "{\"error\":\"invalid_json\"}", 400);
     }
 
-    smartbin_config_t *cfg = app_config_get();
-    const cJSON *full_cm = cJSON_GetObjectItemCaseSensitive(root, "full_cm");
-    const cJSON *empty_cm = cJSON_GetObjectItemCaseSensitive(root, "empty_cm");
-    const cJSON *per_s = cJSON_GetObjectItemCaseSensitive(root, "periodic_interval_s");
-    const cJSON *oled_s = cJSON_GetObjectItemCaseSensitive(root, "oled_sleep_timeout_s");
-    const cJSON *ui_mode = cJSON_GetObjectItemCaseSensitive(root, "oled_ui_mode");
-    const cJSON *hold_s = cJSON_GetObjectItemCaseSensitive(root, "hold_open_s");
-
-    if (cJSON_IsNumber(full_cm) && full_cm->valuedouble > 1.0) {
-        cfg->full_dist_cm = (float)full_cm->valuedouble;
-    }
-    if (cJSON_IsNumber(empty_cm) && empty_cm->valuedouble > cfg->full_dist_cm) {
-        cfg->empty_dist_cm = (float)empty_cm->valuedouble;
-    }
-    if (cJSON_IsNumber(per_s) && per_s->valueint >= 30) {
-        cfg->periodic_interval_s = (uint32_t)per_s->valueint;
-        trash_bin_fsm_reload_timer(cfg->periodic_interval_s);
-    }
-    if (cJSON_IsNumber(oled_s) && oled_s->valueint >= 0) {
-        cfg->oled_sleep_timeout_s = (uint32_t)oled_s->valueint;
-        oled_dancing_cat_set_sleep_timeout(cfg->oled_sleep_timeout_s);
-    }
-    if (cJSON_IsNumber(hold_s) && hold_s->valueint >= 1 && hold_s->valueint <= 60) {
-        cfg->hold_open_s = (uint8_t)hold_s->valueint;
-    }
-    if (cJSON_IsString(ui_mode) && ui_mode->valuestring != NULL) {
-        if (strcmp(ui_mode->valuestring, "split_dashboard") == 0) {
-            cfg->oled_ui_mode = (uint8_t)OLED_UI_MODE_SPLIT_DASHBOARD;
-        } else if (strcmp(ui_mode->valuestring, "mascot_only") == 0) {
-            cfg->oled_ui_mode = (uint8_t)OLED_UI_MODE_MASCOT_ONLY;
-        } else {
-            cfg->oled_ui_mode = (uint8_t)OLED_UI_MODE_HUD_MASCOT;
-        }
-        oled_hud_set_ui_mode((oled_ui_mode_t)cfg->oled_ui_mode);
-    }
-
-    app_config_save(cfg);
+    smartbin_config_apply_result_t res;
+    esp_err_t apply_err = app_config_apply_json(root, &res);
     cJSON_Delete(root);
 
-    ESP_LOGI(TAG, "LAN HTTP updated configuration in NVS");
-    return send_json_response(req, "{\"status\":\"ok\"}", 200);
+    if (apply_err != ESP_OK) {
+        char err_buf[96];
+        const char *code = (res.error_code != NULL) ? res.error_code : "config_apply_failed";
+        snprintf(err_buf, sizeof(err_buf), "{\"error\":\"%s\"}", code);
+        int status = (apply_err == ESP_ERR_INVALID_ARG) ? 400 : 500;
+        return send_json_response(req, err_buf, status);
+    }
+
+    smartbin_config_t cfg_snap;
+    app_config_get_snapshot(&cfg_snap);
+
+    if (res.reload_timer) {
+        trash_bin_fsm_reload_timer(cfg_snap.periodic_interval_s);
+    }
+    if (res.update_oled_sleep) {
+        oled_dancing_cat_set_sleep_timeout(cfg_snap.oled_sleep_timeout_s);
+    }
+    if (res.update_oled_ui) {
+        oled_hud_set_ui_mode((oled_ui_mode_t)cfg_snap.oled_ui_mode);
+    }
+    if (res.update_oled_display) {
+        oled_dancing_cat_set_display_config(cfg_snap.oled_contrast,
+                                            cfg_snap.oled_flip_180,
+                                            cfg_snap.oled_invert);
+    }
+    if (res.update_rgb) {
+        rgb_status_update_config(cfg_snap.rgb_enabled, cfg_snap.rgb_brightness_pct,
+                                 cfg_snap.rgb_hold_s, cfg_snap.near_full_pct,
+                                 cfg_snap.full_alert_pct);
+    }
+    if (res.update_batt) {
+        battery_ina219_update_config(cfg_snap.batt_capacity_mah, cfg_snap.batt_low_pct);
+    }
+    if (res.update_ultra) {
+        ultrasonic_hcsr04_set_sample_count(cfg_snap.ultra_samples);
+    }
+    if (res.update_servo) {
+        servo_sg90_set_close_params(cfg_snap.servo_close_speed, cfg_snap.settle_delay_ms);
+    }
+    if (res.update_mqtt) {
+        net_ble_mqtt_reconfigure_mqtt();
+    }
+
+    char resp_buf[96];
+    snprintf(resp_buf, sizeof(resp_buf),
+             "{\"status\":\"ok\",\"reboot_required\":%s}",
+             res.reboot_required ? "true" : "false");
+    ESP_LOGI(TAG, "LAN HTTP updated configuration in NVS (reboot_required=%d)", (int)res.reboot_required);
+    return send_json_response(req, resp_buf, 200);
+}
+
+/**
+ * @brief POST /api/action
+ * Executes device maintenance/test actions:
+ *   reset_cycles, reset_battery_full, servo_test, reboot, factory_reset
+ */
+static esp_err_t api_action_post_handler(httpd_req_t *req)
+{
+    char body[256];
+    int err_status = 400;
+    const char *err_json = "{\"error\":\"empty_body\"}";
+    if (!recv_json_body(req, body, sizeof(body), &err_status, &err_json)) {
+        return send_json_response(req, err_json, err_status);
+    }
+
+    cJSON *root = cJSON_Parse(body);
+    if (root == NULL) {
+        return send_json_response(req, "{\"error\":\"invalid_json\"}", 400);
+    }
+
+    const cJSON *action_item = cJSON_GetObjectItemCaseSensitive(root, "action");
+    if (!cJSON_IsString(action_item) || action_item->valuestring == NULL) {
+        action_item = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+    }
+    if (!cJSON_IsString(action_item) || action_item->valuestring == NULL) {
+        cJSON_Delete(root);
+        return send_json_response(req, "{\"error\":\"missing_action\"}", 400);
+    }
+
+    const char *action = action_item->valuestring;
+    if (strcmp(action, "reset_cycles") == 0) {
+        cJSON_Delete(root);
+        esp_err_t err = app_config_reset_cycles(app_config_get());
+        if (err != ESP_OK) {
+            return send_json_response(req, "{\"error\":\"reset_cycles_failed\"}", 500);
+        }
+        return send_json_response(req, "{\"status\":\"ok\",\"open_cycles\":0}", 200);
+    } else if (strcmp(action, "reset_battery_full") == 0) {
+        cJSON_Delete(root);
+        battery_ina219_reset_full();
+        return send_json_response(req, "{\"status\":\"ok\",\"battery_pct\":100}", 200);
+    } else if (strcmp(action, "servo_test") == 0) {
+        const cJSON *angle_item = cJSON_GetObjectItemCaseSensitive(root, "angle");
+        if (!cJSON_IsNumber(angle_item) || angle_item->valueint < 0 || angle_item->valueint > 180) {
+            cJSON_Delete(root);
+            return send_json_response(req, "{\"error\":\"invalid_angle\"}", 400);
+        }
+        uint8_t angle = (uint8_t)angle_item->valueint;
+        cJSON_Delete(root);
+        trash_bin_fsm_trigger_servo_test(angle);
+        char resp[64];
+        snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"angle\":%u}", (unsigned)angle);
+        return send_json_response(req, resp, 200);
+    } else if (strcmp(action, "reboot") == 0) {
+        cJSON_Delete(root);
+        net_ble_mqtt_schedule_reboot(800);
+        return send_json_response(req, "{\"status\":\"ok\",\"rebooting\":true}", 200);
+    } else if (strcmp(action, "factory_reset") == 0) {
+        cJSON_Delete(root);
+        esp_err_t err = app_config_factory_reset();
+        if (err != ESP_OK) {
+            return send_json_response(req, "{\"error\":\"factory_reset_failed\"}", 500);
+        }
+        net_ble_mqtt_schedule_reboot(800);
+        return send_json_response(req, "{\"status\":\"ok\",\"factory_reset\":true,\"rebooting\":true}", 200);
+    }
+
+    cJSON_Delete(root);
+    return send_json_response(req, "{\"error\":\"unknown_action\"}", 400);
 }
 
 /**
@@ -443,6 +652,13 @@ static const httpd_uri_t uri_api_config = {
     .user_ctx  = NULL,
 };
 
+static const httpd_uri_t uri_api_action = {
+    .uri       = "/api/action",
+    .method    = HTTP_POST,
+    .handler   = api_action_post_handler,
+    .user_ctx  = NULL,
+};
+
 static const httpd_uri_t uri_options_all = {
     .uri       = "/*",
     .method    = HTTP_OPTIONS,
@@ -452,7 +668,7 @@ static const httpd_uri_t uri_options_all = {
 
 /* ---------------- mDNS Lifecycle ---------------- */
 
-static esp_err_t start_mdns_service(void)
+static esp_err_t start_mdns_service(uint16_t port)
 {
     if (s_mdns_initialized) {
         return ESP_OK;
@@ -462,14 +678,18 @@ static esp_err_t start_mdns_service(void)
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_device_id, sizeof(s_device_id), "smartbin_s3_%02x%02x%02x", mac[3], mac[4], mac[5]);
 
+    smartbin_config_t cfg_snap;
+    app_config_get_snapshot(&cfg_snap);
+    const char *mdns_host = (cfg_snap.device_name[0] != '\0') ? cfg_snap.device_name : s_device_id;
+
     esp_err_t err = mdns_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mdns_init failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    mdns_hostname_set(s_device_id);
-    mdns_instance_name_set(s_device_id);
+    mdns_hostname_set(mdns_host);
+    mdns_instance_name_set(mdns_host);
 
     mdns_txt_item_t service_txt_data[] = {
         {"version", "2.0.0"},
@@ -478,7 +698,7 @@ static esp_err_t start_mdns_service(void)
         {"type", "receptacle"},
     };
 
-    err = mdns_service_add(s_device_id, "_waste", "_tcp", 80,
+    err = mdns_service_add(mdns_host, "_waste", "_tcp", port,
                            service_txt_data, sizeof(service_txt_data) / sizeof(service_txt_data[0]));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "mdns_service_add failed: %s", esp_err_to_name(err));
@@ -487,7 +707,7 @@ static esp_err_t start_mdns_service(void)
     }
 
     s_mdns_initialized = true;
-    ESP_LOGI(TAG, "mDNS announced: hostname='%s.local', service='_waste._tcp':80", s_device_id);
+    ESP_LOGI(TAG, "mDNS announced: hostname='%s.local', service='_waste._tcp':%u", mdns_host, (unsigned)port);
     return ESP_OK;
 }
 
@@ -506,18 +726,37 @@ static void stop_mdns_service(void)
 
 esp_err_t lan_server_start(void)
 {
+    SemaphoreHandle_t mux = get_srv_mutex();
+    if (mux != NULL) {
+        xSemaphoreTake(mux, portMAX_DELAY);
+    }
+
+    smartbin_config_t cfg_snap;
+    app_config_get_snapshot(&cfg_snap);
+    if (!cfg_snap.lan_enabled) {
+        ESP_LOGI(TAG, "LAN HTTP server is disabled in NVS configuration");
+        if (mux != NULL) {
+            xSemaphoreGive(mux);
+        }
+        return ESP_OK;
+    }
+    uint16_t port = (cfg_snap.lan_port == 80 || cfg_snap.lan_port >= 1024) ? cfg_snap.lan_port : 80;
+
     if (s_server != NULL) {
         ESP_LOGI(TAG, "LAN HTTP server is already running");
+        if (mux != NULL) {
+            xSemaphoreGive(mux);
+        }
         return ESP_OK;
     }
 
-    esp_err_t err = start_mdns_service();
+    esp_err_t err = start_mdns_service(port);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Proceeding with HTTP server despite mDNS warning (%s)", esp_err_to_name(err));
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = 80;
+    config.server_port = port;
     config.ctrl_port = 32768;
     config.stack_size = 10240;
     config.max_uri_handlers = 12;
@@ -527,6 +766,9 @@ esp_err_t lan_server_start(void)
     err = httpd_start(&s_server, &config);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start LAN HTTP server on port %d: %s", config.server_port, esp_err_to_name(err));
+        if (mux != NULL) {
+            xSemaphoreGive(mux);
+        }
         return err;
     }
 
@@ -536,24 +778,45 @@ esp_err_t lan_server_start(void)
     httpd_register_uri_handler(s_server, &uri_api_lid);
     httpd_register_uri_handler(s_server, &uri_api_measure);
     httpd_register_uri_handler(s_server, &uri_api_config);
+    httpd_register_uri_handler(s_server, &uri_api_action);
     httpd_register_uri_handler(s_server, &uri_options_all);
 
     ESP_LOGI(TAG, "LAN HTTP server started successfully on port %d", config.server_port);
+    if (mux != NULL) {
+        xSemaphoreGive(mux);
+    }
     return ESP_OK;
 }
 
 esp_err_t lan_server_stop(void)
 {
+    SemaphoreHandle_t mux = get_srv_mutex();
+    if (mux != NULL) {
+        xSemaphoreTake(mux, portMAX_DELAY);
+    }
+
     if (s_server != NULL) {
         ESP_LOGI(TAG, "Stopping LAN HTTP server...");
         httpd_stop(s_server);
         s_server = NULL;
     }
     stop_mdns_service();
+
+    if (mux != NULL) {
+        xSemaphoreGive(mux);
+    }
     return ESP_OK;
 }
 
 bool lan_server_is_running(void)
 {
-    return (s_server != NULL);
+    SemaphoreHandle_t mux = get_srv_mutex();
+    if (mux != NULL) {
+        xSemaphoreTake(mux, portMAX_DELAY);
+    }
+    bool running = (s_server != NULL);
+    if (mux != NULL) {
+        xSemaphoreGive(mux);
+    }
+    return running;
 }

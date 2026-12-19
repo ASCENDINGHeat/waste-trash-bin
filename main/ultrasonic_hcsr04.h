@@ -14,7 +14,12 @@ extern "C" {
 esp_err_t ultrasonic_hcsr04_init(void);
 
 /**
- * @brief Perform a 5-sample median-filtered ultrasonic distance measurement (in cm).
+ * @brief Update median filter sample count (3, 5, or 7 pings)
+ */
+void ultrasonic_hcsr04_set_sample_count(uint8_t samples);
+
+/**
+ * @brief Perform a median-filtered ultrasonic distance measurement (in cm).
  *
  * @param[out] out_distance_cm Measured median distance in centimeters
  * @return ESP_OK if at least one valid echo was captured, ESP_ERR_TIMEOUT otherwise

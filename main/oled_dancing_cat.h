@@ -28,7 +28,9 @@ typedef enum {
     OLED_WARN_PIR_STUCK_TIMEOUT,   /* 30s PIR stuck-sensor safety close      */
     OLED_WARN_SENSOR_ECHO_ERR,     /* HC-SR04 ultrasonic echo timeout        */
     OLED_WARN_WIFI_FAILOVER,       /* Wi-Fi disconnected -> BLE failover     */
-    OLED_WARN_WIFI_RESET           /* NVS Wi-Fi credentials cleared          */
+    OLED_WARN_WIFI_RESET,          /* NVS Wi-Fi credentials cleared          */
+    OLED_WARN_BLE_ACTIVE,          /* BOOT button BLE/IP info modal          */
+    OLED_WARN_LOW_BATTERY          /* 1S battery SoC <= threshold / <= 3.30V */
 } oled_warn_code_t;
 
 /**
@@ -49,6 +51,11 @@ typedef struct {
     uint16_t lid_hold_rem_ds;      /* Remaining hold time in 0.1s units */
     uint16_t lid_hold_total_ds;    /* Configured total hold time in 0.1s units */
     bool pir_active;
+    bool battery_present;
+    uint8_t battery_soc_pct;
+    float battery_voltage_v;
+    bool battery_charging;
+    bool battery_low;
 } oled_hud_state_t;
 
 /**
@@ -80,6 +87,11 @@ void oled_dancing_cat_power_off(void);
 void oled_hud_set_ui_mode(oled_ui_mode_t mode);
 
 /**
+ * @brief Update OLED contrast (0..255), 180-degree flip, and global display invert.
+ */
+void oled_dancing_cat_set_display_config(uint8_t contrast, bool flip_180, bool global_invert);
+
+/**
  * @brief Replace the full shared Core 1 HUD state snapshot.
  */
 void oled_hud_update(const oled_hud_state_t *state);
@@ -101,6 +113,12 @@ void oled_hud_set_sensor_state(uint8_t fill_percent, float distance_cm, bool ful
  */
 void oled_hud_set_lid_state(smartbin_lid_state_t lid_state, uint16_t hold_rem_ds,
                             uint16_t hold_total_ds, bool pir_active, uint32_t open_cycles);
+
+/**
+ * @brief Update 1S INA219 battery State of Charge fields inside the shared HUD snapshot.
+ */
+void oled_hud_set_battery_state(bool present, uint8_t soc_pct, float voltage_v,
+                                bool charging, bool low_battery);
 
 /**
  * @brief Trigger a non-blocking centered warning popup modal over the active screen.
