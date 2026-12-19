@@ -41,6 +41,16 @@ bool net_ble_mqtt_is_connected(void);
  */
 int8_t net_ble_mqtt_get_rssi(void);
 
+/**
+ * @brief Hot-apply MQTT enable/disable and broker URI changes from NVS config
+ */
+void net_ble_mqtt_reconfigure_mqtt(void);
+
+/**
+ * @brief Schedule an asynchronous device reboot after delay_ms (allows HTTP/BLE ACK flush)
+ */
+void net_ble_mqtt_schedule_reboot(uint32_t delay_ms);
+
 #ifdef __cplusplus
 }
 #endif

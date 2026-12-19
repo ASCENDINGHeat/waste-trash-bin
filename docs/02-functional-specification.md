@@ -35,10 +35,10 @@ stateDiagram-v2
     IDLE_CLOSED --> LID_OPENING : PIR (GPIO 2) == HIGH
     IDLE_CLOSED --> PERIODIC_MEASURE : Periodic Timer Expired (Lid Closed)
     PERIODIC_MEASURE --> PUBLISH_TELEMETRY : 5x HC-SR04 Median Filter
-    LID_OPENING --> LID_OPEN_HOLD : Fast Open (150ms -> 90°)
+    LID_OPENING --> LID_OPEN_HOLD : Fast Open (350ms -> 180°)
     LID_OPEN_HOLD --> LID_OPEN_HOLD : PIR HIGH (reset 3s hold timer, max 30s cap)
     LID_OPEN_HOLD --> LID_CLOSING : Hold Timer Expired (or 30s Stuck Timeout)
-    LID_CLOSING --> SETTLING : Soft-Close Ramp (500ms -> 0°)
+    LID_CLOSING --> SETTLING : Soft-Close Ramp (1000ms -> 0°)
     SETTLING --> MEASURING_FILL : Wait 400ms + Detach Servo PWM (ledc_stop)
     MEASURING_FILL --> PUBLISH_TELEMETRY : 5x HC-SR04 Median Filter
     PUBLISH_TELEMETRY --> COOLDOWN : Update RGB LED + Publish MQTT / BLE GATT
@@ -47,12 +47,12 @@ stateDiagram-v2
 
 ### 2.1 Step-by-Step Operational Rules
 1. **Motion Trigger (`IDLE_CLOSED -> LID_OPENING`)**:
-   - When `GPIO 2` (`HC-SR501` `OUT`) transitions `HIGH`, the FSM immediately enables the `SG90` PWM channel (`GPIO 21`) and moves the servo to the **Open Angle** ($90^\circ$, configurable $60^\circ\text{–}120^\circ$) in $\sim 150\text{ ms}$.
+   - When `GPIO 2` (`HC-SR501` `OUT`) transitions `HIGH`, the FSM immediately enables the `SG90` PWM channel (`GPIO 21`) and moves the servo to the **Open Angle** ($180^\circ$, configurable $30^\circ\text{–}180^\circ$) in $\sim 350\text{ ms}$ (scaled proportionally to travel angle).
 2. **Dwell / Hold Open (`LID_OPEN_HOLD`)**:
    - Remains open for $3.0\text{ seconds}$ after the last detected motion.
    - If motion persists (`GPIO 2` stays `HIGH`), the $3.0\text{ s}$ hold timer resets continuously up to a **maximum stuck-sensor safety cap of $30\text{ seconds}$**.
 3. **Soft-Close Ramp (`LID_CLOSING`)**:
-   - Instead of snapping abruptly to $0^\circ$ (which slams the lid and vibrates the ultrasonic sensor), the servo angle is interpolated smoothly from $90^\circ \to 0^\circ$ over $500\text{ ms}$ ($20\text{ ms}$ steps).
+   - Instead of snapping abruptly to $0^\circ$ (which slams the lid and vibrates the ultrasonic sensor), the servo angle is interpolated smoothly from $180^\circ \to 0^\circ$ over $1000\text{ ms}$ ($50 \times 20\text{ ms}$ steps, scaled proportionally to travel angle).
 4. **Mechanical Settling & PWM Auto-Detach (`SETTLING`)**:
    - Once at $0^\circ$, waits $400\text{ ms}$ so the lid comes to a complete rest, then calls `ledc_stop()` to **detach PWM pulses**, eliminating servo idle hum, overheating, and 5V rail noise.
 5. **Post-Close Ultrasonic Measurement (`MEASURING_FILL`)**:
